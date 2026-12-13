@@ -1,17 +1,28 @@
 {
   "name": "pi-backlog-chain",
   "version": "0.1.0",
+  "description": "Pi extension that runs an autonomous chain over a backlog with dependencies.",
+  "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "keywords": [
     "pi-package"
   ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "pi": {
     "extensions": [
       "./extensions/chain/index.ts"
     ],
     "prompts": [
       "./prompts/*.md"
-    ]
+    ],
+    "subagents": {
+      "agents": [
+        "./agents"
+      ]
+    }
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -21,10 +32,6 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
-  "description": "",
-  "main": "index.js",
-  "author": "",
-  "license": "ISC",
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.10.0",
     "typebox": "^1.4.9",
