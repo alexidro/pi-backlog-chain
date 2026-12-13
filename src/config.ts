@@ -1,6 +1,22 @@
-/** Retry policy for failed sessions and quota blocks. */
+export const EXECUTORS = ["auto", "pi-subagents", "direct"] as const;
+export type Executor = (typeof EXECUTORS)[number];
+
+/** Agent name used for each role by subagent executors. */
+export interface AgentRoles {
+  readonly analyst: string;
+  readonly worker: string;
+  readonly reviewer: string;
+}
+
+export interface WatcherConfig {
+  readonly debounceSeconds: number;
+  readonly fallbackPollMinutes: number;
+}
+
+/** Retry policy for failed attempts and quota blocks. */
 export interface RetryConfig {
   readonly maxAttempts: number;
+  readonly backoffMinutes: readonly number[];
   readonly quotaPollMinutes: number;
 }
 
@@ -13,6 +29,12 @@ export interface ChainConfig {
   readonly logsDir: string;
   readonly pointBudget: number;
   readonly maxHoursPerChain: number;
+  /** Optional cost cap in USD; undefined means no cap. */
+  readonly maxCostPerChain?: number;
+  readonly executor: Executor;
+  readonly agents: AgentRoles;
+  readonly watcher: WatcherConfig;
+  readonly watchdogMinutes: number;
   readonly retry: RetryConfig;
 }
 
@@ -28,21 +50,53 @@ export const DEFAULT_CONFIG: ChainConfig = {
   logsDir: ".pi/chain/logs",
   pointBudget: 6,
   maxHoursPerChain: 10,
-  retry: { maxAttempts: 3, quotaPollMinutes: 30 },
+  executor: "auto",
+  agents: { analyst: "scout", worker: "worker", reviewer: "reviewer" },
+  watcher: { debounceSeconds: 5, fallbackPollMinutes: 5 },
+  watchdogMinutes: 30,
+  retry: { maxAttempts: 3, backoffMinutes: [1, 5, 15], quotaPollMinutes: 30 },
 };
 
-type Validator = (value: unknown, path: string) => string | undefined;
+type Validator = (value: unknown, path: string) => string[];
 
-const nonEmptyString: Validator = (value, path) =>
-  typeof value === "string" && value.trim() !== "" ? undefined : `${path} must be a non-empty string`;
+/** A nested object whose present keys are validated; unknown keys are errors to catch typos. */
+type Schema = { readonly [key: string]: Validator };
 
-const positiveNumber: Validator = (value, path) =>
-  typeof value === "number" && Number.isFinite(value) && value > 0 ? undefined : `${path} must be a positive number`;
+const check =
+  (isValid: (value: unknown) => boolean, expected: string): Validator =>
+  (value, path) =>
+    isValid(value) ? [] : [`${path} must be ${expected}`];
 
-const positiveInteger: Validator = (value, path) =>
-  Number.isInteger(value) && (value as number) > 0 ? undefined : `${path} must be a positive integer`;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-const TOP_LEVEL: Readonly<Record<Exclude<keyof ChainConfig, "retry">, Validator>> = {
+const isPositiveNumber = (value: unknown): boolean =>
+  typeof value === "number" && Number.isFinite(value) && value > 0;
+
+const nonEmptyString = check((v) => typeof v === "string" && v.trim() !== "", "a non-empty string");
+const positiveNumber = check(isPositiveNumber, "a positive number");
+const positiveInteger = check((v) => Number.isInteger(v) && (v as number) > 0, "a positive integer");
+const positiveNumberList = check(
+  (v) => Array.isArray(v) && v.length > 0 && v.every(isPositiveNumber),
+  "a non-empty array of positive numbers",
+);
+const executor = check(
+  (v) => (EXECUTORS as readonly unknown[]).includes(v),
+  `one of ${EXECUTORS.join(", ")}`,
+);
+
+const object =
+  (schema: Schema): Validator =>
+  (value, path) => {
+    if (!isRecord(value)) return [`${path} must be an object`];
+    return Object.entries(value).flatMap(([key, field]) => {
+      const fieldPath = path === "" ? key : `${path}.${key}`;
+      const validator = schema[key];
+      return validator ? validator(field, fieldPath) : [`${fieldPath} is not a known option`];
+    });
+  };
+
+const CONFIG_SCHEMA: Validator = object({
   backlog: nonEmptyString,
   specsDir: nonEmptyString,
   analystStagingDir: nonEmptyString,
@@ -50,30 +104,16 @@ const TOP_LEVEL: Readonly<Record<Exclude<keyof ChainConfig, "retry">, Validator>
   logsDir: nonEmptyString,
   pointBudget: positiveNumber,
   maxHoursPerChain: positiveNumber,
-};
+  maxCostPerChain: positiveNumber,
+  executor,
+  agents: object({ analyst: nonEmptyString, worker: nonEmptyString, reviewer: nonEmptyString }),
+  watcher: object({ debounceSeconds: positiveNumber, fallbackPollMinutes: positiveNumber }),
+  watchdogMinutes: positiveNumber,
+  retry: object({ maxAttempts: positiveInteger, backoffMinutes: positiveNumberList, quotaPollMinutes: positiveNumber }),
+});
 
-const RETRY: Readonly<Record<keyof RetryConfig, Validator>> = {
-  maxAttempts: positiveInteger,
-  quotaPollMinutes: positiveNumber,
-};
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** Validates the present keys of `raw` against `schema`; unknown keys are errors to catch typos. */
-function validateFields(
-  raw: Record<string, unknown>,
-  schema: Readonly<Record<string, Validator>>,
-  prefix: string,
-  ignore: readonly string[] = [],
-): string[] {
-  return Object.entries(raw).flatMap(([key, value]) => {
-    if (ignore.includes(key)) return [];
-    const validator = schema[key];
-    const error = validator ? validator(value, `${prefix}${key}`) : `${prefix}${key} is not a known option`;
-    return error ? [error] : [];
-  });
-}
+const section = <T extends object>(defaults: T, raw: unknown): T =>
+  ({ ...defaults, ...(isRecord(raw) ? raw : {}) }) as T;
 
 /**
  * Merges a raw `.pi/chain.json` value over the defaults.
@@ -83,21 +123,17 @@ export function resolveConfig(raw: unknown): ConfigResult {
   if (raw === undefined) return { ok: true, config: DEFAULT_CONFIG };
   if (!isRecord(raw)) return { ok: false, errors: ["config must be a JSON object"] };
 
-  const errors = validateFields(raw, TOP_LEVEL, "", ["retry"]);
-  const rawRetry = raw.retry;
-  if (rawRetry !== undefined) {
-    if (isRecord(rawRetry)) errors.push(...validateFields(rawRetry, RETRY, "retry."));
-    else errors.push("retry must be an object");
-  }
+  const errors = CONFIG_SCHEMA(raw, "");
   if (errors.length > 0) return { ok: false, errors };
 
-  const retry = isRecord(rawRetry) ? rawRetry : {};
   return {
     ok: true,
     config: {
       ...DEFAULT_CONFIG,
       ...raw,
-      retry: { ...DEFAULT_CONFIG.retry, ...retry },
+      agents: section(DEFAULT_CONFIG.agents, raw.agents),
+      watcher: section(DEFAULT_CONFIG.watcher, raw.watcher),
+      retry: section(DEFAULT_CONFIG.retry, raw.retry),
     } as ChainConfig,
   };
 }

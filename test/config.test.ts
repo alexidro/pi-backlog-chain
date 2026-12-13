@@ -10,12 +10,27 @@ describe("resolveConfig", () => {
     expect(resolveConfig({})).toEqual({ ok: true, config: DEFAULT_CONFIG });
   });
 
-  it("merges a partial config over the defaults, including nested retry", () => {
-    const result = resolveConfig({ pointBudget: 8, retry: { maxAttempts: 5 } });
+  it("has no cost cap by default", () => {
+    expect(DEFAULT_CONFIG.maxCostPerChain).toBeUndefined();
+  });
+
+  it("merges a partial config over the defaults, including nested sections", () => {
+    const result = resolveConfig({
+      pointBudget: 8,
+      agents: { worker: "my-worker" },
+      watcher: { debounceSeconds: 10 },
+      retry: { maxAttempts: 5 },
+    });
 
     expect(result).toEqual({
       ok: true,
-      config: { ...DEFAULT_CONFIG, pointBudget: 8, retry: { maxAttempts: 5, quotaPollMinutes: 30 } },
+      config: {
+        ...DEFAULT_CONFIG,
+        pointBudget: 8,
+        agents: { analyst: "scout", worker: "my-worker", reviewer: "reviewer" },
+        watcher: { debounceSeconds: 10, fallbackPollMinutes: 5 },
+        retry: { maxAttempts: 5, backoffMinutes: [1, 5, 15], quotaPollMinutes: 30 },
+      },
     });
   });
 
@@ -28,7 +43,12 @@ describe("resolveConfig", () => {
       logsDir: "logs",
       pointBudget: 4,
       maxHoursPerChain: 2.5,
-      retry: { maxAttempts: 1, quotaPollMinutes: 15 },
+      maxCostPerChain: 20,
+      executor: "direct",
+      agents: { analyst: "a", worker: "w", reviewer: "r" },
+      watcher: { debounceSeconds: 2, fallbackPollMinutes: 1 },
+      watchdogMinutes: 15,
+      retry: { maxAttempts: 1, backoffMinutes: [2], quotaPollMinutes: 15 },
     };
 
     expect(resolveConfig(full)).toEqual({ ok: true, config: full });
@@ -43,8 +63,11 @@ describe("resolveConfig", () => {
       backlog: "  ",
       pointBudget: 0,
       maxHoursPerChain: Number.POSITIVE_INFINITY,
-      testCommand: 1,
-      retry: { maxAttempts: 1.5, quotaPollMinutes: -1 },
+      maxCostPerChain: -1,
+      executor: "claude",
+      agents: { worker: "" },
+      watchdogMinutes: "30",
+      retry: { maxAttempts: 1.5, backoffMinutes: [], quotaPollMinutes: -1 },
     });
 
     expect(result).toEqual({
@@ -53,21 +76,38 @@ describe("resolveConfig", () => {
         "backlog must be a non-empty string",
         "pointBudget must be a positive number",
         "maxHoursPerChain must be a positive number",
-        "testCommand must be a non-empty string",
+        "maxCostPerChain must be a positive number",
+        "executor must be one of auto, pi-subagents, direct",
+        "agents.worker must be a non-empty string",
+        "watchdogMinutes must be a positive number",
         "retry.maxAttempts must be a positive integer",
+        "retry.backoffMinutes must be a non-empty array of positive numbers",
         "retry.quotaPollMinutes must be a positive number",
       ],
     });
   });
 
-  it("rejects unknown keys to catch typos", () => {
-    expect(resolveConfig({ pointBuget: 6, retry: { maxAttempt: 3 } })).toEqual({
+  it("rejects backoff lists containing invalid values", () => {
+    expect(resolveConfig({ retry: { backoffMinutes: [1, 0] } })).toEqual({
       ok: false,
-      errors: ["pointBuget is not a known option", "retry.maxAttempt is not a known option"],
+      errors: ["retry.backoffMinutes must be a non-empty array of positive numbers"],
     });
   });
 
-  it("rejects a retry value that is not an object", () => {
-    expect(resolveConfig({ retry: 3 })).toEqual({ ok: false, errors: ["retry must be an object"] });
+  it("rejects unknown keys at any depth to catch typos", () => {
+    expect(
+      resolveConfig({ pointBuget: 6, agents: { planner: "oracle" }, retry: { maxAttempt: 3 } }),
+    ).toEqual({
+      ok: false,
+      errors: [
+        "pointBuget is not a known option",
+        "agents.planner is not a known option",
+        "retry.maxAttempt is not a known option",
+      ],
+    });
+  });
+
+  it.each(["agents", "watcher", "retry"])("rejects a %s value that is not an object", (key) => {
+    expect(resolveConfig({ [key]: 3 })).toEqual({ ok: false, errors: [`${key} must be an object`] });
   });
 });
