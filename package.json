@@ -14,13 +14,19 @@
   },
   "type": "module",
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "extension",
+    "backlog",
+    "autonomous",
+    "agents"
   ],
   "files": [
     "extensions",
     "src",
     "prompts",
-    "agents"
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=22.19.0"

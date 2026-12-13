@@ -1,0 +1,130 @@
+# pi-backlog-chain
+
+A [Pi](https://pi.dev) extension that works through a backlog of specs with dependencies, autonomously and for hours. It picks the next ready items, runs them in a fresh session, has the result checked by an independent reviewer and commits it. When an item needs the operator, its dependents are parked and the chain keeps going with everything else.
+
+> [!WARNING]
+> **Early development: not usable yet.** The core logic exists as tested pure functions, but most of it is not wired into Pi. Today the extension only registers the `--chain` and `--analyst` flags and sets the terminal title. See [Status](#status).
+
+## How it works
+
+- **Specs are the backlog.** Each item is a Markdown file in `docs/specs/` with optional YAML frontmatter: size, code area, mode, priority, dependencies.
+- **The extension owns the state.** Item states live in `.pi/chain/state.json`, written only by the extension. `backlog.md` is a generated, read-only view.
+- **Adaptive batches.** Each session takes the highest-priority ready item and adds others from the same area and mode, within a point budget.
+- **Fresh context.** Every batch runs in a new Pi session.
+- **Whoever implements does not self-certify.** The extension runs the tests itself and starts a separate, read-only Pi process as the final reviewer. Accepted items get one commit each.
+- **Parking instead of stopping.** Items that are failed, invalid or waiting for the operator park their dependents. The rest of the queue keeps going.
+- **Analyst in parallel.** `pi --analyst` opens a session that can read the code and write specs but nothing else, so you can add items while the chain runs.
+- **Pluggable execution.** Work is done through [pi-subagents](https://github.com/nicobailon/pi-subagents) when it is installed, or directly by the chain session otherwise.
+
+## Status
+
+| Area | State |
+| --- | --- |
+| `--chain` and `--analyst` flags, terminal title | Done |
+| `.pi/chain.json` validation and defaults | Logic done, not wired |
+| Spec frontmatter, `state.json`, status cascade, batch selection, `backlog.md` rendering | Logic done, not wired |
+| Interactive setup and `/chain-setup` | Planned |
+| Executors (`direct`, `pi-subagents`), verification and commits | Planned |
+| Analyst tools and restrictions | Planned |
+| Listening mode, lock, control commands | Planned |
+| Retries, quota handling, watchdog, tmux launcher | Planned |
+| JSONL logs, `/chain-log`, `/chain-digest` | Planned |
+
+## Requirements
+
+- [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent`)
+- Node.js 22.19 or later
+- Optional: [pi-subagents](https://github.com/nicobailon/pi-subagents), used as the execution backend when available
+
+## Installation
+
+The package is not on npm yet. Install it from GitHub:
+
+```bash
+pi install git:github.com/alexidro/pi-backlog-chain
+```
+
+Add `-l` to install it only for the current project. To try it once without installing it, use `pi -e git:github.com/alexidro/pi-backlog-chain`.
+
+## Usage
+
+```bash
+pi --chain     # run the chain on the current project's backlog
+pi --analyst   # analysis session that can only write specs
+```
+
+### Item specs
+
+One file per item, named after its id (for example `docs/specs/AUTH-012.md`). Every frontmatter field is optional:
+
+```yaml
+---
+size: M            # S | M | L (default M)
+area: auth-api     # code area; only items from the same area share a session (default general)
+mode: pipeline     # direct | pipeline | heavy (default pipeline)
+priority: 2        # 1 is the most urgent (default 3)
+deps: [AUTH-010]   # ids of the items this one depends on
+manual_check: false
+---
+
+What to build, constraints and acceptance criteria.
+```
+
+### Configuration
+
+Per-project settings live in `.pi/chain.json`. Every field is optional, and unknown keys are rejected to catch typos. Committing the file is recommended.
+
+```json
+{
+  "specsDir": "docs/specs",
+  "testCommand": "npm test",
+  "pointBudget": 6,
+  "maxHoursPerChain": 10,
+  "executor": "auto",
+  "review": { "enabled": true, "model": "anthropic/claude-sonnet-4-5", "thinking": "high" }
+}
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `backlog` | `backlog.md` | Generated, read-only backlog view |
+| `specsDir` | `docs/specs` | Item specs with frontmatter |
+| `analystStagingDir` | `.pi/chain/staging` | Where the analyst writes drafts not yet promoted to specs |
+| `testCommand` | `npm test` | Command the extension runs to verify an item |
+| `logsDir` | `.pi/chain/logs` | JSONL logs, one file per chain launch |
+| `pointBudget` | `6` | Maximum points per session, with S = 1, M = 3, L = 8 |
+| `maxHoursPerChain` | `10` | The chain pauses after this many hours |
+| `maxCostPerChain` | none | The chain pauses after this cost in USD |
+| `executor` | `auto` | `auto`, `pi-subagents` or `direct` |
+| `agents.analyst`, `agents.worker`, `agents.reviewer` | `scout`, `worker`, `reviewer` | Agent used for each role by the `pi-subagents` executor |
+| `review.enabled` | `true` | Final review by a separate Pi process; can be turned off only with the `pi-subagents` executor |
+| `review.model` | session model | Model of the final reviewer, as accepted by `pi --model` |
+| `review.thinking` | session level | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
+| `watcher.debounceSeconds` | `5` | Wait after the last spec change before reacting |
+| `watcher.fallbackPollMinutes` | `5` | Safety poll in case the watcher misses events |
+| `watchdogMinutes` | `30` | No progress for this long means the session is hung |
+| `retry.maxAttempts` | `3` | Attempts before an item becomes `failed` |
+| `retry.backoffMinutes` | `[1, 5, 15]` | Wait before each retry; the last value repeats |
+| `retry.quotaPollMinutes` | `30` | Retry interval when a quota block gives no reset time |
+
+## Security
+
+The chain runs unattended. Before using it on a project, keep in mind:
+
+- `testCommand` from `.pi/chain.json` is run as a shell command. Treat that file like any other script in the repository, and review it in projects you did not write.
+- The chain edits files and creates git commits in the working directory. Run it on a branch or in a dedicated worktree.
+- Use `maxHoursPerChain` and `maxCostPerChain` to limit how long and how much a chain can run.
+
+## Development
+
+```bash
+npm install
+npm run typecheck
+npm test
+```
+
+All logic lives in `src/` as pure functions tested in `test/`. `extensions/chain/index.ts` contains only the Pi integration. Pi's documentation for the installed version is in `node_modules/@earendil-works/pi-coding-agent/docs`.
+
+## License
+
+[MIT](LICENSE)
