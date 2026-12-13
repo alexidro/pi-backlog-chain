@@ -1,6 +1,16 @@
 export const EXECUTORS = ["auto", "pi-subagents", "direct"] as const;
 export type Executor = (typeof EXECUTORS)[number];
 
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+/** Final review owned by the extension. Unset model or thinking means the session's. */
+export interface ReviewConfig {
+  readonly enabled: boolean;
+  readonly model?: string;
+  readonly thinking?: ThinkingLevel;
+}
+
 /** Agent name used for each role by subagent executors. */
 export interface AgentRoles {
   readonly analyst: string;
@@ -33,6 +43,7 @@ export interface ChainConfig {
   readonly maxCostPerChain?: number;
   readonly executor: Executor;
   readonly agents: AgentRoles;
+  readonly review: ReviewConfig;
   readonly watcher: WatcherConfig;
   readonly watchdogMinutes: number;
   readonly retry: RetryConfig;
@@ -52,6 +63,7 @@ export const DEFAULT_CONFIG: ChainConfig = {
   maxHoursPerChain: 10,
   executor: "auto",
   agents: { analyst: "scout", worker: "worker", reviewer: "reviewer" },
+  review: { enabled: true },
   watcher: { debounceSeconds: 5, fallbackPollMinutes: 5 },
   watchdogMinutes: 30,
   retry: { maxAttempts: 3, backoffMinutes: [1, 5, 15], quotaPollMinutes: 30 },
@@ -80,10 +92,9 @@ const positiveNumberList = check(
   (v) => Array.isArray(v) && v.length > 0 && v.every(isPositiveNumber),
   "a non-empty array of positive numbers",
 );
-const executor = check(
-  (v) => (EXECUTORS as readonly unknown[]).includes(v),
-  `one of ${EXECUTORS.join(", ")}`,
-);
+const oneOf = (values: readonly string[]): Validator =>
+  check((v) => values.includes(v as string), `one of ${values.join(", ")}`);
+const boolean = check((v) => typeof v === "boolean", "a boolean");
 
 const object =
   (schema: Schema): Validator =>
@@ -105,8 +116,9 @@ const CONFIG_SCHEMA: Validator = object({
   pointBudget: positiveNumber,
   maxHoursPerChain: positiveNumber,
   maxCostPerChain: positiveNumber,
-  executor,
+  executor: oneOf(EXECUTORS),
   agents: object({ analyst: nonEmptyString, worker: nonEmptyString, reviewer: nonEmptyString }),
+  review: object({ enabled: boolean, model: nonEmptyString, thinking: oneOf(THINKING_LEVELS) }),
   watcher: object({ debounceSeconds: positiveNumber, fallbackPollMinutes: positiveNumber }),
   watchdogMinutes: positiveNumber,
   retry: object({ maxAttempts: positiveInteger, backoffMinutes: positiveNumberList, quotaPollMinutes: positiveNumber }),
@@ -132,6 +144,7 @@ export function resolveConfig(raw: unknown): ConfigResult {
       ...DEFAULT_CONFIG,
       ...raw,
       agents: section(DEFAULT_CONFIG.agents, raw.agents),
+      review: section(DEFAULT_CONFIG.review, raw.review),
       watcher: section(DEFAULT_CONFIG.watcher, raw.watcher),
       retry: section(DEFAULT_CONFIG.retry, raw.retry),
     } as ChainConfig,

@@ -14,10 +14,15 @@ describe("resolveConfig", () => {
     expect(DEFAULT_CONFIG.maxCostPerChain).toBeUndefined();
   });
 
+  it("enables the final review with the session model and thinking by default", () => {
+    expect(DEFAULT_CONFIG.review).toEqual({ enabled: true });
+  });
+
   it("merges a partial config over the defaults, including nested sections", () => {
     const result = resolveConfig({
       pointBudget: 8,
       agents: { worker: "my-worker" },
+      review: { thinking: "low" },
       watcher: { debounceSeconds: 10 },
       retry: { maxAttempts: 5 },
     });
@@ -28,6 +33,7 @@ describe("resolveConfig", () => {
         ...DEFAULT_CONFIG,
         pointBudget: 8,
         agents: { analyst: "scout", worker: "my-worker", reviewer: "reviewer" },
+        review: { enabled: true, thinking: "low" },
         watcher: { debounceSeconds: 10, fallbackPollMinutes: 5 },
         retry: { maxAttempts: 5, backoffMinutes: [1, 5, 15], quotaPollMinutes: 30 },
       },
@@ -46,6 +52,7 @@ describe("resolveConfig", () => {
       maxCostPerChain: 20,
       executor: "direct",
       agents: { analyst: "a", worker: "w", reviewer: "r" },
+      review: { enabled: false, model: "anthropic/claude-sonnet-4-5", thinking: "high" },
       watcher: { debounceSeconds: 2, fallbackPollMinutes: 1 },
       watchdogMinutes: 15,
       retry: { maxAttempts: 1, backoffMinutes: [2], quotaPollMinutes: 15 },
@@ -66,6 +73,7 @@ describe("resolveConfig", () => {
       maxCostPerChain: -1,
       executor: "claude",
       agents: { worker: "" },
+      review: { enabled: "yes", model: "", thinking: "extreme" },
       watchdogMinutes: "30",
       retry: { maxAttempts: 1.5, backoffMinutes: [], quotaPollMinutes: -1 },
     });
@@ -79,6 +87,9 @@ describe("resolveConfig", () => {
         "maxCostPerChain must be a positive number",
         "executor must be one of auto, pi-subagents, direct",
         "agents.worker must be a non-empty string",
+        "review.enabled must be a boolean",
+        "review.model must be a non-empty string",
+        "review.thinking must be one of off, minimal, low, medium, high, xhigh, max",
         "watchdogMinutes must be a positive number",
         "retry.maxAttempts must be a positive integer",
         "retry.backoffMinutes must be a non-empty array of positive numbers",
@@ -107,7 +118,7 @@ describe("resolveConfig", () => {
     });
   });
 
-  it.each(["agents", "watcher", "retry"])("rejects a %s value that is not an object", (key) => {
+  it.each(["agents", "review", "watcher", "retry"])("rejects a %s value that is not an object", (key) => {
     expect(resolveConfig({ [key]: 3 })).toEqual({ ok: false, errors: [`${key} must be an object`] });
   });
 });
