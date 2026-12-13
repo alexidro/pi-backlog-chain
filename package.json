@@ -1,0 +1,34 @@
+{
+  "name": "pi-backlog-chain",
+  "version": "0.1.0",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/chain/index.ts"
+    ],
+    "prompts": [
+      "./prompts/*.md"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "description": "",
+  "main": "index.js",
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "typebox": "^1.4.9",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
