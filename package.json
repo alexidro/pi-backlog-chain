@@ -2,11 +2,25 @@
   "name": "pi-backlog-chain",
   "version": "0.1.0",
   "description": "Pi extension that runs an autonomous chain over a backlog with dependencies.",
-  "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "author": "alexidro (https://github.com/alexidro)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexidro/pi-backlog-chain.git"
+  },
+  "homepage": "https://github.com/alexidro/pi-backlog-chain#readme",
+  "bugs": {
+    "url": "https://github.com/alexidro/pi-backlog-chain/issues"
+  },
   "type": "module",
   "keywords": [
     "pi-package"
+  ],
+  "files": [
+    "extensions",
+    "src",
+    "prompts",
+    "agents"
   ],
   "engines": {
     "node": ">=22.19.0"
