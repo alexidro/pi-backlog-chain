@@ -4,6 +4,7 @@ import {
   loadChain,
   nodeFileSystem,
   prepareChain,
+  readSpecTexts,
   regenerateBacklog,
   saveState,
   writeAtomic,
@@ -159,6 +160,18 @@ describe("loadChain", () => {
     expect(result.kind === "state_error" && result.errors[0]).toMatch(error);
     expect(ops).toEqual([]);
     expect(files.get(STATE)).toBe(text);
+  });
+});
+
+describe("readSpecTexts", () => {
+  it("reads the full spec files of the given ids and leaves out missing ones", async () => {
+    const text = spec("size: S");
+    const { fs, ops } = memoryFs({ "/project/specs/A.md": text, "/project/specs/B.md": "# B\n" });
+
+    const texts = await readSpecTexts(fs, paths, "specs", ["A", "MISSING"]);
+
+    expect(texts).toEqual(new Map([["A", text]]));
+    expect(ops).toEqual([]);
   });
 });
 

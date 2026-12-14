@@ -3,7 +3,7 @@
 A [Pi](https://pi.dev) extension that works through a backlog of specs with dependencies, autonomously and for hours. It picks the next ready items, runs them in a fresh session, has the result checked by an independent reviewer and commits it. When an item needs the operator, its dependents are parked and the chain keeps going with everything else.
 
 > [!WARNING]
-> **Early development: not usable yet.** The core logic exists as tested pure functions, but most of it is not wired into Pi. Today `--chain` and `--analyst` set the terminal title, load and validate the project's chain files and regenerate `backlog.md`; no items are run yet. See [Status](#status).
+> **Early development: not usable unattended yet.** `pi --chain` already runs batches of items in fresh sessions with the `direct` executor, but the extension does not yet run the tests, review the work or commit it: an item the session reports as done is accepted as is. See [Status](#status).
 
 ## How it works
 
@@ -23,9 +23,11 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | `--chain` and `--analyst` flags, terminal title | Done |
 | `.pi/chain.json` loading, validation and defaults at session start | Done |
 | File layer: specs and `state.json` loading, atomic writes, `backlog.md` regeneration at session start | Done |
-| Batch selection | Logic done, not wired |
+| Batch selection and session cycle (one fresh session per batch, `chain_report`) | Done |
+| `direct` executor | Done |
 | Interactive setup and `/chain-setup` | Planned |
-| Executors (`direct`, `pi-subagents`), verification and commits | Planned |
+| Verification by the extension (tests, final reviewer) and one commit per item | Planned |
+| `pi-subagents` executor | Planned |
 | Analyst tools and restrictions | Planned |
 | Listening mode, lock, control commands | Planned |
 | Retries, quota handling, watchdog, tmux launcher | Planned |
@@ -61,6 +63,22 @@ At session start, both flags load `.pi/chain.json`, the specs in `specsDir` and 
 - In a project that Pi does not trust, no chain file is read.
 
 A missing `.pi/chain.json` means defaults, a missing specs folder means an empty backlog and a missing `state.json` means no stored states.
+
+### The chain
+
+With `--chain`, once the files are loaded, the extension runs this cycle:
+
+1. It selects the next batch: the highest-priority ready item, plus ready items with the same area and mode within `pointBudget`.
+2. It marks the batch `in_progress` in `state.json` and regenerates `backlog.md`.
+3. It opens a fresh session and sends a kickoff prompt with the item specs, the instructions for the item mode and the closing rules.
+4. The session implements the items and reports each one with the `chain_report` tool: `item`, `status` (`done`, `built_awaiting_check`, `blocked_decision` or `failed`), `summary`, `decisions`, `manual_checks`, `open_questions` and `files`, all mandatory. A report is rejected for an item outside the batch or already reported. A `done` report becomes `built_awaiting_check` when the spec has `manual_check: true` or the report lists manual checks.
+5. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the next batch starts.
+
+The chain stops with a message when no item is ready. Items found `in_progress` when `pi --chain` starts, left by an interrupted run, are closed as failed attempts.
+
+- **Pausing:** pressing Escape aborts the run and pauses the chain without failing the items. `/chain-next` resumes it; items of the paused batch still without a report are then closed as failed attempts.
+- **Executor:** only `direct` is available: the chain session implements the items itself. `executor: "auto"` uses it; `"pi-subagents"` stops the chain with an error until that executor is supported.
+- **Not yet:** the extension does not run `testCommand`, start the final reviewer or commit. Until then a `done` report is recorded without independent verification, and the changes stay uncommitted in the working tree. Retries are not implemented either: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
 
 ### Item specs
 

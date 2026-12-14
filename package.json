@@ -25,6 +25,7 @@
   "files": [
     "extensions",
     "src",
+    "templates",
     "prompts",
     "CHANGELOG.md"
   ],

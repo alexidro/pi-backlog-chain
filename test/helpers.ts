@@ -1,5 +1,6 @@
 import type { FileSystem } from "../src/files.ts";
 import { ITEM_DEFAULTS, type Item } from "../src/item.ts";
+import type { ChainReport } from "../src/report.ts";
 import { EMPTY_STATE, setItemState, type ChainState, type StoredStatus } from "../src/state.ts";
 
 export const item = (id: string, overrides: Partial<Omit<Item, "id">> = {}): Item => ({
@@ -14,6 +15,18 @@ export const stateWith = (entries: Readonly<Record<string, StoredStatus>>, reaso
       setItemState(state, id, { status, attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z", ...(reason ? { reason } : {}) }),
     EMPTY_STATE,
   );
+
+/** A `done` report with empty lists, to override per test. */
+export const chainReport = (id: string, overrides: Partial<Omit<ChainReport, "item">> = {}): ChainReport => ({
+  item: id,
+  status: "done",
+  summary: `${id} implemented`,
+  decisions: [],
+  manual_checks: [],
+  open_questions: [],
+  files: [],
+  ...overrides,
+});
 
 /** One operation recorded by `memoryFs`, to assert write order. */
 export type FsOp =

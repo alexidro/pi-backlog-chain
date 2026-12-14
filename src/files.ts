@@ -181,6 +181,21 @@ export async function loadChain(fs: FileSystem, paths: ChainPaths): Promise<Load
   return { kind: "ok", chain: { config: config.config, ...specs, state: state.state } };
 }
 
+/** Reads the full text of the given items' spec files. Specs missing on disk are left out of the map. */
+export async function readSpecTexts(
+  fs: FileSystem,
+  paths: ChainPaths,
+  specsDir: string,
+  ids: readonly string[],
+): Promise<Map<string, string>> {
+  const texts = new Map<string, string>();
+  for (const id of ids) {
+    const text = await fs.readText(join(paths.root, specsDir, `${id}.md`));
+    if (text !== null) texts.set(id, text);
+  }
+  return texts;
+}
+
 /** Writes a temporary file in the target's folder, then renames it over the target, so the target is never partial. */
 export async function writeAtomic(fs: FileSystem, path: string, text: string): Promise<void> {
   const tmpPath = join(dirname(path), `.${basename(path)}.tmp`);
