@@ -1,3 +1,4 @@
+import type { FileSystem } from "../src/files.ts";
 import { ITEM_DEFAULTS, type Item } from "../src/item.ts";
 import { EMPTY_STATE, setItemState, type ChainState, type StoredStatus } from "../src/state.ts";
 
@@ -13,3 +14,57 @@ export const stateWith = (entries: Readonly<Record<string, StoredStatus>>, reaso
       setItemState(state, id, { status, attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z", ...(reason ? { reason } : {}) }),
     EMPTY_STATE,
   );
+
+/** One operation recorded by `memoryFs`, to assert write order. */
+export type FsOp =
+  | { readonly op: "write" | "mkdir"; readonly path: string }
+  | { readonly op: "rename"; readonly from: string; readonly to: string };
+
+/**
+ * In-memory `FileSystem`. Folders are implied by file paths plus explicit `mkdir` calls.
+ * `failOn` makes a write or rename throw, to check that the target is never left partial.
+ */
+export function memoryFs(
+  initial: Readonly<Record<string, string>> = {},
+  failOn: { readonly write?: string; readonly rename?: string } = {},
+) {
+  const files = new Map(Object.entries(initial));
+  const dirs = new Set<string>();
+  const ops: FsOp[] = [];
+  const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
+  const dirExists = (path: string) => dirs.has(path) || [...files.keys()].some((file) => file.startsWith(`${path}/`));
+  const missing = (path: string) => Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+
+  const fs: FileSystem = {
+    readText: async (path) => files.get(path) ?? null,
+    listDir: async (path) => {
+      if (!dirExists(path)) return null;
+      const names = [...files.keys(), ...dirs]
+        .filter((entry) => entry.startsWith(`${path}/`))
+        .map((entry) => entry.slice(path.length + 1).split("/")[0] as string);
+      return [...new Set(names)];
+    },
+    writeText: async (path, text) => {
+      ops.push({ op: "write", path });
+      if (!dirExists(parentOf(path))) throw missing(path);
+      if (failOn.write === path) {
+        files.set(path, text.slice(0, 1));
+        throw new Error(`write failed: ${path}`);
+      }
+      files.set(path, text);
+    },
+    rename: async (from, to) => {
+      ops.push({ op: "rename", from, to });
+      const text = files.get(from);
+      if (text === undefined) throw missing(from);
+      if (failOn.rename === to) throw new Error(`rename failed: ${to}`);
+      files.set(to, text);
+      files.delete(from);
+    },
+    mkdir: async (path) => {
+      ops.push({ op: "mkdir", path });
+      for (let dir = path; dir !== "/"; dir = parentOf(dir)) dirs.add(dir);
+    },
+  };
+  return { fs, files, ops };
+}

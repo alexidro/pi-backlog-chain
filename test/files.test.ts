@@ -1,0 +1,358 @@
+import { describe, expect, it } from "vitest";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import {
+  loadChain,
+  nodeFileSystem,
+  prepareChain,
+  regenerateBacklog,
+  saveState,
+  writeAtomic,
+  type LoadedChain,
+  type NodeFsPromises,
+} from "../src/files.ts";
+import { EMPTY_STATE, serializeState } from "../src/state.ts";
+import { item, memoryFs, stateWith } from "./helpers.ts";
+
+const paths = { root: "/project", configDir: ".pi" };
+const CONFIG = "/project/.pi/chain.json";
+const STATE = "/project/.pi/chain/state.json";
+const spec = (frontmatter: string) => `---\n${frontmatter}\n---\n\n# Title\n`;
+
+const loaded = async (files: Record<string, string>): Promise<LoadedChain> => {
+  const result = await loadChain(memoryFs(files).fs, paths);
+  if (result.kind !== "ok") throw new Error(`expected ok, got ${result.kind}`);
+  return result.chain;
+};
+
+describe("loadChain", () => {
+  it("uses defaults when config, specs folder and state are missing", async () => {
+    const { fs, ops } = memoryFs();
+
+    expect(await loadChain(fs, paths)).toEqual({
+      kind: "ok",
+      chain: { config: DEFAULT_CONFIG, items: [], invalid: [], state: EMPTY_STATE },
+    });
+    expect(ops).toEqual([]);
+  });
+
+  it("reads the config over the defaults", async () => {
+    const chain = await loaded({ [CONFIG]: JSON.stringify({ specsDir: "specs", pointBudget: 4 }) });
+
+    expect(chain.config).toEqual({ ...DEFAULT_CONFIG, specsDir: "specs", pointBudget: 4 });
+  });
+
+  it("rejects a config that is not valid JSON", async () => {
+    const result = await loadChain(memoryFs({ [CONFIG]: "{ nope" }).fs, paths);
+
+    expect(result.kind).toBe("config_error");
+    expect(result.kind === "config_error" && result.errors[0]).toMatch(/^\.pi\/chain\.json is not valid JSON: /);
+  });
+
+  it("rejects a config that breaks the schema", async () => {
+    const result = await loadChain(memoryFs({ [CONFIG]: JSON.stringify({ pointBudget: 0, typo: 1 }) }).fs, paths);
+
+    expect(result).toEqual({
+      kind: "config_error",
+      errors: ["pointBudget must be a positive number", "typo is not a known option"],
+    });
+  });
+
+  it.each(["/etc/backlog.md", "../backlog.md", "docs/../../backlog.md", "..", "C:\\backlog.md", "..\\backlog.md"])(
+    "rejects a project path outside the project: %s",
+    async (path) => {
+      const result = await loadChain(memoryFs({ [CONFIG]: JSON.stringify({ backlog: path }) }).fs, paths);
+
+      expect(result).toEqual({ kind: "config_error", errors: ["backlog must be a relative path inside the project"] });
+    },
+  );
+
+  it.each([".", "docs/..", "./", "docs/"])("rejects a backlog path that does not name a file: %s", async (path) => {
+    const result = await loadChain(memoryFs({ [CONFIG]: JSON.stringify({ backlog: path }) }).fs, paths);
+
+    expect(result).toEqual({ kind: "config_error", errors: ["backlog must be a file path inside the project"] });
+  });
+
+  it.each([
+    ".pi/chain.json",
+    ".pi/chain",
+    ".pi/chain/state.json",
+    ".pi/chain/logs/x.md",
+    "docs/../.pi/chain.json",
+    ".pi\\chain\\state.json",
+  ])(
+    "rejects a backlog path over the chain's own files: %s",
+    async (path) => {
+      const result = await loadChain(memoryFs({ [CONFIG]: JSON.stringify({ backlog: path }) }).fs, paths);
+
+      expect(result).toEqual({
+        kind: "config_error",
+        errors: ["backlog must not overwrite the chain's own files (.pi/chain.json, .pi/chain/)"],
+      });
+    },
+  );
+
+  it.each([".pi/backlog.md", ".pi/chain.md", ".pi/chainx/backlog.md"])(
+    "accepts a backlog path next to the chain files: %s",
+    async (path) => {
+      expect((await loaded({ [CONFIG]: JSON.stringify({ backlog: path }) })).config.backlog).toBe(path);
+    },
+  );
+
+  it("turns backslashes in project paths into forward slashes", async () => {
+    const raw = { backlog: "docs\\backlog.md", specsDir: "docs\\items", logsDir: "logs\\chain" };
+    const chain = await loaded({ [CONFIG]: JSON.stringify(raw) });
+
+    expect(chain.config).toMatchObject({ backlog: "docs/backlog.md", specsDir: "docs/items", logsDir: "logs/chain" });
+  });
+
+  it("checks every project path", async () => {
+    const raw = { specsDir: "/specs", analystStagingDir: "../staging", logsDir: "/logs", backlog: "docs/../backlog.md" };
+    const result = await loadChain(memoryFs({ [CONFIG]: JSON.stringify(raw) }).fs, paths);
+
+    expect(result).toEqual({
+      kind: "config_error",
+      errors: [
+        "specsDir must be a relative path inside the project",
+        "analystStagingDir must be a relative path inside the project",
+        "logsDir must be a relative path inside the project",
+      ],
+    });
+  });
+
+  it("splits valid and invalid specs and ignores other files", async () => {
+    const chain = await loaded({
+      "/project/docs/specs/B.md": spec("priority: 2\ndeps: [A]"),
+      "/project/docs/specs/A.md": spec("size: S"),
+      "/project/docs/specs/BAD.md": spec("size: XL"),
+      "/project/docs/specs/README.txt": "not a spec",
+      "/project/docs/specs/drafts/C.md": spec("size: S"),
+    });
+
+    expect(chain.items).toEqual([item("A", { size: "S" }), item("B", { priority: 2, deps: ["A"] })]);
+    expect(chain.invalid).toEqual([{ id: "BAD", errors: ["size must be one of S, M, L"] }]);
+  });
+
+  it("reads specs from the configured folder", async () => {
+    const chain = await loaded({
+      [CONFIG]: JSON.stringify({ specsDir: "items" }),
+      "/project/items/X.md": spec("area: io"),
+      "/project/docs/specs/Y.md": spec("area: io"),
+    });
+
+    expect(chain.items.map((entry) => entry.id)).toEqual(["X"]);
+  });
+
+  it("reads a valid state", async () => {
+    const state = stateWith({ A: "done" });
+
+    expect((await loaded({ [STATE]: JSON.stringify(state) })).state).toEqual(state);
+  });
+
+  it.each([
+    ["not JSON", "{", /^\.pi\/chain\/state\.json is not valid JSON: /],
+    ["schema-invalid", JSON.stringify({ version: 2, items: {} }), /^state must be an object with version 1/],
+  ])("rejects a %s state without writing anything", async (_name, text, error) => {
+    const { fs, files, ops } = memoryFs({ [STATE]: text });
+    const result = await loadChain(fs, paths);
+
+    expect(result.kind).toBe("state_error");
+    expect(result.kind === "state_error" && result.errors[0]).toMatch(error);
+    expect(ops).toEqual([]);
+    expect(files.get(STATE)).toBe(text);
+  });
+});
+
+describe("writeAtomic", () => {
+  it("writes a temporary file in the same folder, then renames it", async () => {
+    const { fs, files, ops } = memoryFs({ "/project/backlog.md": "old" });
+    await writeAtomic(fs, "/project/backlog.md", "new");
+
+    expect(ops).toEqual([
+      { op: "mkdir", path: "/project" },
+      { op: "write", path: "/project/.backlog.md.tmp" },
+      { op: "rename", from: "/project/.backlog.md.tmp", to: "/project/backlog.md" },
+    ]);
+    expect([...files]).toEqual([["/project/backlog.md", "new"]]);
+  });
+
+  it("creates missing parent folders", async () => {
+    const { fs, files } = memoryFs();
+    await writeAtomic(fs, "/project/a/b/out.md", "text");
+
+    expect(files.get("/project/a/b/out.md")).toBe("text");
+  });
+
+  it("leaves the target untouched when the write fails", async () => {
+    const { fs, files } = memoryFs({ "/project/backlog.md": "old" }, { write: "/project/.backlog.md.tmp" });
+
+    await expect(writeAtomic(fs, "/project/backlog.md", "new")).rejects.toThrow("write failed");
+    expect(files.get("/project/backlog.md")).toBe("old");
+  });
+
+  it("leaves the target untouched when the rename fails", async () => {
+    const { fs, files } = memoryFs({ "/project/backlog.md": "old" }, { rename: "/project/backlog.md" });
+
+    await expect(writeAtomic(fs, "/project/backlog.md", "new")).rejects.toThrow("rename failed");
+    expect(files.get("/project/backlog.md")).toBe("old");
+  });
+});
+
+describe("saveState", () => {
+  it("writes the serialized state atomically, creating its folder", async () => {
+    const { fs, files, ops } = memoryFs();
+    const state = stateWith({ B: "failed", A: "done" });
+    await saveState(fs, paths, state);
+
+    expect(files.get(STATE)).toBe(serializeState(state));
+    expect(ops.at(-1)).toEqual({ op: "rename", from: "/project/.pi/chain/.state.json.tmp", to: STATE });
+  });
+});
+
+describe("regenerateBacklog", () => {
+  it("writes the backlog at the configured path with links to the configured specs folder", async () => {
+    const files = {
+      [CONFIG]: JSON.stringify({ backlog: "docs/backlog.md", specsDir: "docs/items" }),
+      "/project/docs/items/A.md": spec("size: S"),
+      "/project/docs/items/BAD.md": spec("size: XL"),
+    };
+    const chain = await loaded(files);
+    const { fs, files: written } = memoryFs(files);
+    await regenerateBacklog(fs, paths, chain);
+
+    const text = written.get("/project/docs/backlog.md") ?? "";
+    expect(text).toContain("| [A](items/A.md) | ready |");
+    expect(text).toContain("| [BAD](items/BAD.md) | invalid spec |");
+    expect(written.has("/project/backlog.md")).toBe(false);
+  });
+
+  it("links specs correctly when the configured paths use backslashes", async () => {
+    const files = {
+      [CONFIG]: JSON.stringify({ backlog: "docs\\backlog.md", specsDir: "docs\\items" }),
+      "/project/docs/items/A.md": spec("size: S"),
+    };
+    const chain = await loaded(files);
+    const { fs, files: written } = memoryFs(files);
+    await regenerateBacklog(fs, paths, chain);
+
+    expect(written.get("/project/docs/backlog.md")).toContain("| [A](items/A.md) | ready |");
+  });
+});
+
+describe("prepareChain", () => {
+  it("regenerates the backlog and returns the chain", async () => {
+    const { fs, files } = memoryFs({ "/project/docs/specs/A.md": spec("size: S") });
+    const result = await prepareChain(fs, paths);
+
+    expect(result.notices).toEqual([]);
+    expect(result.chain?.items).toEqual([item("A", { size: "S" })]);
+    expect(files.get("/project/backlog.md")).toContain("[A](docs/specs/A.md)");
+  });
+
+  it("summarizes invalid specs in one warning and still regenerates the backlog", async () => {
+    const { fs, files } = memoryFs({
+      "/project/docs/specs/A.md": spec("size: XL"),
+      "/project/docs/specs/B.md": spec("mode: fast"),
+    });
+    const result = await prepareChain(fs, paths);
+
+    expect(result.notices).toEqual([{ level: "warning", message: "2 invalid spec(s): A, B (see backlog.md)" }]);
+    expect(result.chain).toBeDefined();
+    expect(files.get("/project/backlog.md")).toContain("invalid spec");
+  });
+
+  it("does not start or write anything on a config error", async () => {
+    const { fs, ops } = memoryFs({ [CONFIG]: "[]" });
+
+    expect(await prepareChain(fs, paths)).toEqual({
+      notices: [{ level: "error", message: "Chain not started: invalid .pi/chain.json: config must be a JSON object" }],
+    });
+    expect(ops).toEqual([]);
+  });
+
+  it("does not start or write anything on an invalid state", async () => {
+    const { fs, ops } = memoryFs({ [STATE]: "null" });
+    const result = await prepareChain(fs, paths);
+
+    expect(result.chain).toBeUndefined();
+    expect(result.notices).toEqual([
+      {
+        level: "error",
+        message:
+          "Chain not started: invalid .pi/chain/state.json (left unchanged): state must be an object with version 1 and an items object",
+      },
+    ]);
+    expect(ops).toEqual([]);
+  });
+
+  it("reports filesystem errors instead of throwing", async () => {
+    const { fs } = memoryFs({}, { write: "/project/.backlog.md.tmp" });
+    const result = await prepareChain(fs, paths);
+
+    expect(result).toEqual({
+      notices: [
+        {
+          level: "error",
+          message: "Chain not started: chain files could not be read or written: write failed: /project/.backlog.md.tmp",
+        },
+      ],
+    });
+  });
+});
+
+describe("nodeFileSystem", () => {
+  const failing = (code: string) => async () => {
+    throw Object.assign(new Error(`${code}: boom`), { code });
+  };
+  const fsp = (overrides: Partial<NodeFsPromises>): NodeFsPromises => ({
+    readFile: async () => "text",
+    readdir: async () => ["A.md"],
+    writeFile: async () => {},
+    rename: async () => {},
+    mkdir: async () => undefined,
+    ...overrides,
+  });
+
+  it("reads files and folders", async () => {
+    const fs = nodeFileSystem(fsp({}));
+
+    expect(await fs.readText("/a")).toBe("text");
+    expect(await fs.listDir("/d")).toEqual(["A.md"]);
+  });
+
+  it("reads a missing file or folder as null", async () => {
+    const fs = nodeFileSystem(fsp({ readFile: failing("ENOENT"), readdir: failing("ENOENT") }));
+
+    expect(await fs.readText("/a")).toBeNull();
+    expect(await fs.listDir("/d")).toBeNull();
+  });
+
+  it("propagates other errors", async () => {
+    const fs = nodeFileSystem(fsp({ readFile: failing("EACCES"), readdir: failing("ENOTDIR") }));
+
+    await expect(fs.readText("/a")).rejects.toThrow("EACCES");
+    await expect(fs.listDir("/d")).rejects.toThrow("ENOTDIR");
+  });
+
+  it("passes writes, renames and recursive mkdir through", async () => {
+    const calls: unknown[][] = [];
+    const fs = nodeFileSystem(
+      fsp({
+        writeFile: async (...args) => void calls.push(["writeFile", ...args]),
+        rename: async (...args) => void calls.push(["rename", ...args]),
+        mkdir: async (...args) => {
+          calls.push(["mkdir", ...args]);
+          return undefined;
+        },
+      }),
+    );
+    await fs.writeText("/a", "x");
+    await fs.rename("/a", "/b");
+    await fs.mkdir("/d");
+
+    expect(calls).toEqual([
+      ["writeFile", "/a", "x", "utf8"],
+      ["rename", "/a", "/b"],
+      ["mkdir", "/d", { recursive: true }],
+    ]);
+  });
+});

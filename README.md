@@ -3,7 +3,7 @@
 A [Pi](https://pi.dev) extension that works through a backlog of specs with dependencies, autonomously and for hours. It picks the next ready items, runs them in a fresh session, has the result checked by an independent reviewer and commits it. When an item needs the operator, its dependents are parked and the chain keeps going with everything else.
 
 > [!WARNING]
-> **Early development: not usable yet.** The core logic exists as tested pure functions, but most of it is not wired into Pi. Today the extension only registers the `--chain` and `--analyst` flags and sets the terminal title. See [Status](#status).
+> **Early development: not usable yet.** The core logic exists as tested pure functions, but most of it is not wired into Pi. Today `--chain` and `--analyst` set the terminal title, load and validate the project's chain files and regenerate `backlog.md`; no items are run yet. See [Status](#status).
 
 ## How it works
 
@@ -21,8 +21,9 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | Area | State |
 | --- | --- |
 | `--chain` and `--analyst` flags, terminal title | Done |
-| `.pi/chain.json` validation and defaults | Logic done, not wired |
-| Spec frontmatter, `state.json`, status cascade, batch selection, `backlog.md` rendering | Logic done, not wired |
+| `.pi/chain.json` loading, validation and defaults at session start | Done |
+| File layer: specs and `state.json` loading, atomic writes, `backlog.md` regeneration at session start | Done |
+| Batch selection | Logic done, not wired |
 | Interactive setup and `/chain-setup` | Planned |
 | Executors (`direct`, `pi-subagents`), verification and commits | Planned |
 | Analyst tools and restrictions | Planned |
@@ -53,6 +54,14 @@ pi --chain     # run the chain on the current project's backlog
 pi --analyst   # analysis session that can only write specs
 ```
 
+At session start, both flags load `.pi/chain.json`, the specs in `specsDir` and `.pi/chain/state.json`, then regenerate `backlog.md`. Problems are reported to the operator (a notification, or stderr without UI):
+
+- An invalid `.pi/chain.json` or `state.json` stops the chain and nothing is written; the state file is never overwritten.
+- Invalid specs are summarized in one line and listed in `backlog.md`.
+- In a project that Pi does not trust, no chain file is read.
+
+A missing `.pi/chain.json` means defaults, a missing specs folder means an empty backlog and a missing `state.json` means no stored states.
+
 ### Item specs
 
 One file per item, named after its id (for example `docs/specs/AUTH-012.md`). Every frontmatter field is optional:
@@ -73,6 +82,8 @@ What to build, constraints and acceptance criteria.
 ### Configuration
 
 Per-project settings live in `.pi/chain.json`. Every field is optional, and unknown keys are rejected to catch typos. Committing the file is recommended.
+
+The paths (`backlog`, `specsDir`, `analystStagingDir`, `logsDir`) are relative to the project and must stay inside it: absolute paths and paths escaping with `..` are rejected. `backlog` must name a file and cannot point at `.pi/chain.json` or inside `.pi/chain/`. Backslashes are read as `/`.
 
 ```json
 {
@@ -111,6 +122,7 @@ Per-project settings live in `.pi/chain.json`. Every field is optional, and unkn
 
 The chain runs unattended. Before using it on a project, keep in mind:
 
+- Chain files are read only in projects that Pi trusts.
 - `testCommand` from `.pi/chain.json` is run as a shell command. Treat that file like any other script in the repository, and review it in projects you did not write.
 - The chain edits files and creates git commits in the working directory. Run it on a branch or in a dedicated worktree.
 - Use `maxHoursPerChain` and `maxCostPerChain` to limit how long and how much a chain can run.

@@ -8,4 +8,5 @@ All notable changes to this package are documented here. Pi shows the entries ne
 
 - `--chain` and `--analyst` flags with a dedicated terminal title.
 - Validation and defaults for `.pi/chain.json`.
-- Spec frontmatter parsing, `state.json`, status cascade with parking, batch selection and `backlog.md` rendering, as tested pure functions not yet wired into Pi.
+- Spec frontmatter parsing, `state.json`, status cascade with parking, batch selection and `backlog.md` rendering, as tested pure functions.
+- File layer: at session start, `--chain` and `--analyst` load and validate `.pi/chain.json`, the specs folder and `state.json`, and regenerate `backlog.md` with atomic writes. Config errors, an invalid state file and invalid specs are reported to the operator; chain files are read only in trusted projects. Configured paths must stay inside the project.
