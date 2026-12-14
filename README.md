@@ -119,8 +119,7 @@ The chain runs unattended. Before using it on a project, keep in mind:
 
 ```bash
 npm install
-npm run typecheck
-npm test
+npm run check   # typecheck, then tests
 ```
 
 All logic lives in `src/` as pure functions tested in `test/`. `extensions/chain/index.ts` contains only the Pi integration. Pi's documentation for the installed version is in `node_modules/@earendil-works/pi-coding-agent/docs`.
