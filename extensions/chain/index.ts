@@ -20,17 +20,20 @@ import {
   type LoadedChain,
   type Notice,
 } from "../../src/files.ts";
+import { MARKER_TYPE, batchMarker, readMarker, type SessionMarker } from "../../src/marker.ts";
 import {
-  INTERRUPTED_REASON,
   MISSING_REPORT_REASON,
   REPORT_STATUSES,
   applyReport,
   closeBatch,
+  closeLeftovers,
   currentBatch,
   kickoffFailed,
   kickoffFailedReason,
+  leftoverMarker,
   revertBatch,
   startBatch,
+  validateBatchMember,
   type ReportStatus,
 } from "../../src/report.ts";
 import { selectBatch } from "../../src/selection.ts";
@@ -38,7 +41,10 @@ import type { ChainState } from "../../src/state.ts";
 import { computeStatuses } from "../../src/status.ts";
 
 const TEMPLATES_DIR = fileURLToPath(new URL("../../templates/", import.meta.url));
-const CHAIN_NEXT = "/chain-next";
+const START_COMMAND = "/backlog-chain-start";
+const NEXT_COMMAND = "/backlog-chain-next";
+const CHAIN_TITLE = "π Chain";
+const STATUS_KEY = "backlog-chain";
 const NEEDS_OPERATOR = new Set(["built_awaiting_check", "blocked_decision", "failed", "invalid"]);
 
 const files = nodeFileSystem(fsp);
@@ -75,42 +81,107 @@ async function persist(paths: ChainPaths, chain: LoadedChain, state: ChainState)
   return next;
 }
 
-export default function (pi: ExtensionAPI) {
-  pi.registerFlag("chain", { description: "Chain session", type: "boolean", default: false });
-  pi.registerFlag("analyst", { description: "Analysis session on the backlog", type: "boolean", default: false });
+const report = (ctx: ExtensionContext, notice: Notice | { level: "info"; message: string }) => {
+  if (ctx.hasUI) ctx.ui.notify(notice.message, notice.level);
+  else console.error(`pi-backlog-chain: ${notice.message}`);
+};
 
-  /** Batch this session was opened for, read from `state.json` at session start. */
-  let sessionBatch: readonly string[] = [];
-  /** True while `/chain-next` prepares and opens a session in this instance. */
-  let cycleRunning = false;
+const showRunning = (ctx: ExtensionContext) => {
+  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("success", "backlog chain running..."));
+};
 
-  const modeTitle = () =>
-    pi.getFlag("chain") ? "π Chain" : pi.getFlag("analyst") ? "π Analyst" : undefined;
+const showPaused = (ctx: ExtensionContext) => {
+  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("dim", "backlog chain paused"));
+};
 
-  const applyTitle = (ctx: ExtensionContext) => {
-    const title = modeTitle();
-    if (title && ctx.hasUI) ctx.ui.setTitle(title);
-  };
+const clearStatus = (ctx: ExtensionContext) => {
+  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+};
 
-  const report = (ctx: ExtensionContext, notice: Notice | { level: "info"; message: string }) => {
-    if (ctx.hasUI) ctx.ui.notify(notice.message, notice.level);
-    else console.error(`pi-backlog-chain: ${notice.message}`);
-  };
+const applyTitle = (ctx: ExtensionContext) => {
+  if (ctx.hasUI) ctx.ui.setTitle(CHAIN_TITLE);
+};
 
-  const loadChainFiles = async (ctx: ExtensionContext): Promise<LoadedChain | undefined> => {
-    if (!(pi.getFlag("chain") || pi.getFlag("analyst"))) return undefined;
-    if (!ctx.isProjectTrusted()) {
-      report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
-      return undefined;
+const stopMessage = (chain: LoadedChain): string => {
+  const statuses = [...computeStatuses(chain.items, chain.invalid, chain.state).values()];
+  const needOperator = statuses.filter((entry) => NEEDS_OPERATOR.has(entry.status)).length;
+  const parked = statuses.filter((entry) => entry.status === "parked_dependency").length;
+  return `Chain stopped: no ready items (${needOperator} need the operator, ${parked} parked; see ${chain.config.backlog})`;
+};
+
+/**
+ * The kickoff of a new batch session could not be sent (no model, no auth): its items, still `in_progress`, become
+ * failed attempts and the chain stops. Runs after the switch, so it uses only the fresh `ctx`.
+ */
+async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[], message: string) {
+  showPaused(fresh);
+  try {
+    const paths = chainPaths(fresh);
+    const chain = await loadOrThrow(paths);
+    const { state, closed } = closeBatch(chain.state, ids, kickoffFailedReason(message), now());
+    // Nothing still in_progress: the session ran and agent_settled already closed the batch.
+    if (closed.length === 0) {
+      report(fresh, { level: "error", message: `Chain session error: ${message}` });
+      return;
     }
-    const { chain, notices } = await prepareChain(files, chainPaths(ctx));
-    for (const notice of notices) report(ctx, notice);
-    return chain;
+    await persist(paths, chain, state);
+    report(fresh, {
+      level: "error",
+      message: `Chain stopped: could not send the kickoff (${message}); ${closed.join(", ")} closed as failed attempt(s). Run ${START_COMMAND} to resume.`,
+    });
+  } catch (error) {
+    report(fresh, {
+      level: "error",
+      message: `Chain stopped: could not send the kickoff (${message}) nor close ${ids.join(", ")}: ${errorText(error)}`,
+    });
+  }
+}
+
+/** At Pi's startup: warns about a chain interrupted by a previous Pi process and pre-fills the command. Never starts it. */
+function offerResume(ctx: ExtensionContext, state: ChainState) {
+  const interrupted = currentBatch(state);
+  if (interrupted.length === 0) return;
+  ctx.ui.notify(
+    `The backlog chain was interrupted (${interrupted.join(", ")} in progress). Press Enter to run ${START_COMMAND} and resume it.`,
+    "warning",
+  );
+  ctx.ui.setEditorText(START_COMMAND);
+}
+
+/** `offerResume` for an ordinary session, which loads the chain read-only and stays quiet about any problem. */
+async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
+  let state: ChainState;
+  try {
+    const loaded = await loadChain(files, chainPaths(ctx));
+    // Unmarked sessions stay quiet: chain files with problems are reported only when the chain runs.
+    if (loaded.kind !== "ok") return;
+    state = loaded.chain.state;
+  } catch {
+    return;
+  }
+  offerResume(ctx, state);
+}
+
+export default function (pi: ExtensionAPI) {
+  /** Marker of this session, read at session start; undefined in ordinary sessions. */
+  let marker: SessionMarker | undefined;
+  /** Marker that decides the reason of the leftovers closed in this session (see `leftoverMarker`). */
+  let leftoverSessionMarker: SessionMarker | undefined;
+  /** True while a chain command prepares and opens a session in this instance. */
+  let cycleRunning = false;
+  /**
+   * True in a batch session while the chain goes on from it: set at session start, cleared when the chain stops
+   * here, so that chatting with the agent afterwards does not restart it.
+   */
+  let chainActive = false;
+
+  const stopChain = (ctx: ExtensionContext, message: string) => {
+    chainActive = false;
+    report(ctx, { level: "error", message: `Chain stopped: ${message}` });
+    if (marker) showPaused(ctx);
   };
 
-  const dispatchChainNext = () => pi.sendUserMessage(CHAIN_NEXT, { expandPromptTemplates: true });
-
-  const registerChainReport = () =>
+  const registerChainReport = (batchItems: readonly string[]) =>
     pi.registerTool({
       name: "chain_report",
       label: "Chain report",
@@ -123,13 +194,15 @@ export default function (pi: ExtensionAPI) {
       parameters: ChainReportParams,
       executionMode: "sequential",
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const member = validateBatchMember(batchItems, params.item);
+        if (!member.ok) throw new Error(member.error);
         const paths = chainPaths(ctx);
         const chain = await loadOrThrow(paths);
         const manualCheck = chain.items.find((item) => item.id === params.item)?.manualCheck ?? false;
         const outcome = applyReport(chain.state, params, manualCheck, now());
         if (!outcome.ok) throw new Error(outcome.error);
         await persist(paths, chain, outcome.state);
-        const remaining = currentBatch(outcome.state);
+        const remaining = batchItems.filter((id) => outcome.state.items[id]?.status === "in_progress");
         const recorded =
           outcome.recorded === params.status ? outcome.recorded : `${outcome.recorded} (manual checks are pending)`;
         const next = remaining.length > 0 ? `Still to report: ${remaining.join(", ")}.` : "Every batch item is reported.";
@@ -140,41 +213,34 @@ export default function (pi: ExtensionAPI) {
       },
     });
 
-  /** Closes the items still `in_progress` as failed attempts; returns the chain with the new state. */
-  const closeLeftovers = async (
-    ctx: ExtensionContext,
-    paths: ChainPaths,
-    chain: LoadedChain,
-    reason: string,
-  ): Promise<LoadedChain> => {
-    const { state, closed } = closeBatch(chain.state, currentBatch(chain.state), reason, now());
+  /** Closes the items an earlier batch left `in_progress`; returns the chain with the new state. */
+  const closeLeftoverItems = async (ctx: ExtensionContext, paths: ChainPaths, chain: LoadedChain) => {
+    const { state, closed } = closeLeftovers(chain.state, leftoverSessionMarker, now());
     if (closed.length === 0) return chain;
-    report(ctx, { level: "warning", message: `${closed.join(", ")} closed as failed attempt(s): ${reason}` });
+    for (const reason of new Set(closed.map((entry) => entry.reason))) {
+      const ids = closed.filter((entry) => entry.reason === reason).map((entry) => entry.id);
+      report(ctx, { level: "warning", message: `${ids.join(", ")} closed as failed attempt(s): ${reason}` });
+    }
     return persist(paths, chain, state);
   };
 
-  const stopMessage = (chain: LoadedChain): string => {
-    const statuses = [...computeStatuses(chain.items, chain.invalid, chain.state).values()];
-    const needOperator = statuses.filter((entry) => NEEDS_OPERATOR.has(entry.status)).length;
-    const parked = statuses.filter((entry) => entry.status === "parked_dependency").length;
-    return `Chain stopped: no ready items (${needOperator} need the operator, ${parked} parked; see ${chain.config.backlog})`;
-  };
-
-  /** Everything `/chain-next` does before the switch. Returns plain data only, or undefined when the chain stops. */
+  /** Everything a chain step does before the switch. Returns plain data only, or undefined when the chain stops. */
   const prepareNextBatch = async (ctx: ExtensionCommandContext) => {
     const paths = chainPaths(ctx);
     let chain = await loadOrThrow(paths);
-    chain = await closeLeftovers(ctx, paths, chain, MISSING_REPORT_REASON);
+    chain = await closeLeftoverItems(ctx, paths, chain);
 
     const executor = resolveExecutor(chain.config.executor);
     if (!executor.ok) {
-      report(ctx, { level: "error", message: `Chain stopped: ${executor.error}` });
+      stopChain(ctx, executor.error);
       return undefined;
     }
 
     const batch = selectBatch(chain.items, computeStatuses(chain.items, chain.invalid, chain.state), chain.config.pointBudget);
     if (batch.length === 0) {
+      chainActive = false;
       report(ctx, { level: "info", message: stopMessage(chain) });
+      if (marker) clearStatus(ctx);
       return undefined;
     }
 
@@ -195,40 +261,13 @@ export default function (pi: ExtensionAPI) {
     return { paths, ids, previous, kickoff, sessionName: `Chain: ${ids.join(", ")}` };
   };
 
-  /**
-   * The kickoff of a new batch session could not be sent (no model, no auth): its items, still `in_progress`, become
-   * failed attempts and the chain stops. Runs after the switch, so it uses only the fresh `ctx`.
-   */
-  const closeUnsentBatch = async (fresh: ExtensionContext, ids: readonly string[], message: string) => {
-    try {
-      const paths = chainPaths(fresh);
-      const chain = await loadOrThrow(paths);
-      const { state, closed } = closeBatch(chain.state, ids, kickoffFailedReason(message), now());
-      // Nothing still in_progress: the session ran and agent_settled already closed the batch.
-      if (closed.length === 0) {
-        report(fresh, { level: "error", message: `Chain session error: ${message}` });
-        return;
-      }
-      await persist(paths, chain, state);
-      report(fresh, {
-        level: "error",
-        message: `Chain stopped: could not send the kickoff (${message}); ${closed.join(", ")} closed as failed attempt(s). Run ${CHAIN_NEXT} to resume.`,
-      });
-    } catch (error) {
-      report(fresh, {
-        level: "error",
-        message: `Chain stopped: could not send the kickoff (${message}) nor close ${ids.join(", ")}: ${errorText(error)}`,
-      });
-    }
-  };
-
-  const runChainNext = async (ctx: ExtensionCommandContext) => {
-    await ctx.waitForIdle();
+  /** One chain step: close leftovers, select a batch, open its session and send the kickoff. */
+  const runChainStep = async (ctx: ExtensionCommandContext) => {
     let next: Awaited<ReturnType<typeof prepareNextBatch>>;
     try {
       next = await prepareNextBatch(ctx);
     } catch (error) {
-      report(ctx, { level: "error", message: `Chain stopped: ${errorText(error)}` });
+      stopChain(ctx, errorText(error));
       return;
     }
     if (!next) return;
@@ -238,6 +277,7 @@ export default function (pi: ExtensionAPI) {
     const result = await ctx.newSession({
       setup: async (sessionManager) => {
         sessionManager.appendSessionInfo(sessionName);
+        sessionManager.appendCustomEntry(MARKER_TYPE, batchMarker(ids));
       },
       withSession: async (fresh) => {
         try {
@@ -249,73 +289,97 @@ export default function (pi: ExtensionAPI) {
     });
     if (!result.cancelled) return;
 
-    // No switch happened, so this ctx is still the current one.
+    // No switch happened, so this ctx is still the current one. Leftovers closed by this step stay closed.
+    chainActive = false;
+    if (marker) showPaused(ctx);
     try {
       const chain = await loadOrThrow(next.paths);
       await persist(next.paths, chain, revertBatch(chain.state, next.ids, next.previous));
       report(ctx, {
         level: "warning",
-        message: `Chain paused: the new session was cancelled; ${next.ids.join(", ")} restored. Run ${CHAIN_NEXT} to resume.`,
+        message: `Chain paused: the new session was cancelled; ${next.ids.join(", ")} restored. Run ${START_COMMAND} to resume.`,
       });
     } catch (error) {
       report(ctx, { level: "error", message: `Chain stopped: could not restore ${next.ids.join(", ")}: ${errorText(error)}` });
     }
   };
 
-  pi.registerCommand("chain-next", {
-    description: "Internal: open the next chain batch session (dispatched by pi --chain)",
-    handler: async (_args, ctx) => {
-      if (!pi.getFlag("chain")) {
-        report(ctx, { level: "warning", message: `${CHAIN_NEXT} runs only in a session started with pi --chain` });
-        return;
-      }
-      if (!ctx.isProjectTrusted()) {
-        report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
-        return;
-      }
-      if (cycleRunning) {
-        report(ctx, { level: "warning", message: `${CHAIN_NEXT} is already running` });
-        return;
-      }
-      cycleRunning = true;
-      sessionBatch = [];
-      try {
-        await runChainNext(ctx);
-      } finally {
-        cycleRunning = false;
-      }
-    },
+  /** Handler of `/backlog-chain-start` and `/backlog-chain-next`: typed by hand, the two behave the same. */
+  const chainCommand = (command: string) => async (_args: string, ctx: ExtensionCommandContext) => {
+    if (!ctx.isProjectTrusted()) {
+      report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
+      return;
+    }
+    if (cycleRunning) {
+      report(ctx, { level: "warning", message: `${command} ignored: the chain is already opening a session` });
+      return;
+    }
+    // Pi runs extension commands at once, even while the agent streams: refuse instead of closing a running batch.
+    if (!ctx.isIdle()) {
+      const after = marker && chainActive ? "the chain goes on by itself when the run settles" : "run it again when the run is over";
+      report(ctx, { level: "warning", message: `${command} ignored: a run is still going in this session; ${after}` });
+      return;
+    }
+    cycleRunning = true;
+    try {
+      await runChainStep(ctx);
+    } finally {
+      cycleRunning = false;
+    }
+  };
+
+  pi.registerCommand("backlog-chain-start", {
+    description: "Start the backlog chain, or resume it after a pause, a stop or a crash",
+    handler: chainCommand(START_COMMAND),
+  });
+
+  pi.registerCommand("backlog-chain-next", {
+    description: `Internal: opens the next batch session, dispatched by the chain after each batch; typed by hand it works like ${START_COMMAND}`,
+    handler: chainCommand(NEXT_COMMAND),
   });
 
   pi.on("session_start", async (event, ctx) => {
+    marker = readMarker(ctx.sessionManager.getEntries());
+    leftoverSessionMarker = leftoverMarker(marker, event.reason);
+    const offersResume = event.reason === "startup" && ctx.hasUI;
+    if (!marker) {
+      // An ordinary session is left alone; only Pi's startup offers to resume an interrupted chain.
+      if (offersResume && ctx.isProjectTrusted()) await offerResumeInOrdinarySession(ctx);
+      return;
+    }
     applyTitle(ctx);
-    const chain = await loadChainFiles(ctx);
-    if (!pi.getFlag("chain") || !chain) return;
-    registerChainReport();
+    if (!ctx.isProjectTrusted()) {
+      report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
+      return;
+    }
+    const { chain, notices } = await prepareChain(files, chainPaths(ctx));
+    for (const notice of notices) report(ctx, notice);
+    if (!chain) return;
+    registerChainReport(marker.items);
+    chainActive = true;
+    // Only a session the chain has just opened is running: a batch session reopened (`pi -c`, /resume, /reload)
+    // waits for the operator, and agent_start turns the status green on the next run.
+    if (event.reason === "new") showRunning(ctx);
+    else showPaused(ctx);
+    if (offersResume) offerResume(ctx, chain.state);
+  });
 
-    // A batch session ("new"), or the same one reloaded: the batch is whatever state.json has in progress.
-    if (event.reason === "new" || event.reason === "reload") {
-      sessionBatch = currentBatch(chain.state);
-      return;
-    }
-    if (event.reason !== "startup") return;
-    try {
-      await closeLeftovers(ctx, chainPaths(ctx), chain, INTERRUPTED_REASON);
-    } catch (error) {
-      report(ctx, { level: "error", message: `Chain not started: ${errorText(error)}` });
-      return;
-    }
-    dispatchChainNext();
+  pi.on("agent_start", async (_event, ctx) => {
+    // The operator continues a paused batch by writing to the agent.
+    if (marker && chainActive) showRunning(ctx);
   });
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (!pi.getFlag("chain") || sessionBatch.length === 0) return;
+    if (!marker || !chainActive) return;
     if (event.aborted) {
-      report(ctx, { level: "warning", message: `Chain paused: the run was aborted. Run ${CHAIN_NEXT} to resume.` });
+      showPaused(ctx);
+      report(ctx, {
+        level: "warning",
+        message: `Chain paused: the run was aborted. Write to the agent to continue the batch, or run ${START_COMMAND} to close it and move on.`,
+      });
       return;
     }
-    const ids = sessionBatch;
-    sessionBatch = [];
+    const ids = marker.items;
     try {
       const paths = chainPaths(ctx);
       const chain = await loadOrThrow(paths);
@@ -325,13 +389,19 @@ export default function (pi: ExtensionAPI) {
         report(ctx, { level: "warning", message: `${closed.join(", ")} closed as failed attempt(s): ${MISSING_REPORT_REASON}` });
       }
       // The kickoff never reached this session: the chain stopped there, an operator prompt must not resume it.
-      if (kickoffFailed(state, ids)) return;
+      if (kickoffFailed(state, ids)) {
+        chainActive = false;
+        showPaused(ctx);
+        return;
+      }
     } catch (error) {
-      report(ctx, { level: "error", message: `Chain stopped: ${errorText(error)}` });
+      stopChain(ctx, errorText(error));
       return;
     }
-    dispatchChainNext();
+    pi.sendUserMessage(NEXT_COMMAND, { expandPromptTemplates: true });
   });
 
-  pi.on("session_info_changed", async (_e, ctx) => applyTitle(ctx));
+  pi.on("session_info_changed", async (_event, ctx) => {
+    if (marker) applyTitle(ctx);
+  });
 }

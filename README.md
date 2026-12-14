@@ -3,7 +3,7 @@
 A [Pi](https://pi.dev) extension that works through a backlog of specs with dependencies, autonomously and for hours. It picks the next ready items, runs them in a fresh session, has the result checked by an independent reviewer and commits it. When an item needs the operator, its dependents are parked and the chain keeps going with everything else.
 
 > [!WARNING]
-> **Early development: not usable unattended yet.** `pi --chain` already runs batches of items in fresh sessions with the `direct` executor, but the extension does not yet run the tests, review the work or commit it: an item the session reports as done is accepted as is. See [Status](#status).
+> **Early development: not usable unattended yet.** `/backlog-chain-start` already runs batches of items in fresh sessions with the `direct` executor, but the extension does not yet run the tests, review the work or commit it: an item the session reports as done is accepted as is. See [Status](#status).
 
 ## How it works
 
@@ -13,25 +13,26 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 - **Fresh context.** Every batch runs in a new Pi session.
 - **Whoever implements does not self-certify.** The extension runs the tests itself and starts a separate, read-only Pi process as the final reviewer. Accepted items get one commit each.
 - **Parking instead of stopping.** Items that are failed, invalid or waiting for the operator park their dependents. The rest of the queue keeps going.
-- **Analyst in parallel.** `pi --analyst` opens a session that can read the code and write specs but nothing else, so you can add items while the chain runs.
+- **Analyst in parallel** (planned). `/backlog-chain-analysis` will open a session that can read the code and write specs but nothing else, so you can add items while the chain runs.
 - **Pluggable execution.** Work is done through [pi-subagents](https://github.com/nicobailon/pi-subagents) when it is installed, or directly by the chain session otherwise.
 
 ## Status
 
 | Area | State |
 | --- | --- |
-| `--chain` and `--analyst` flags, terminal title | Done |
+| `/backlog-chain-start` command, session markers, terminal title and footer status in chain sessions | Done |
+| Resume prompt after a crash | Done |
 | `.pi/chain.json` loading, validation and defaults at session start | Done |
 | File layer: specs and `state.json` loading, atomic writes, `backlog.md` regeneration at session start | Done |
 | Batch selection and session cycle (one fresh session per batch, `chain_report`) | Done |
 | `direct` executor | Done |
-| Interactive setup and `/chain-setup` | Planned |
+| Interactive setup, `/backlog-chain-setup` and `/backlog-chain-config` | Planned |
 | Verification by the extension (tests, final reviewer) and one commit per item | Planned |
 | `pi-subagents` executor | Planned |
-| Analyst tools and restrictions | Planned |
+| `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Planned |
 | Listening mode, lock, control commands | Planned |
 | Retries, quota handling, watchdog, tmux launcher | Planned |
-| JSONL logs, `/chain-log`, `/chain-digest` | Planned |
+| JSONL logs, `/backlog-chain-log`, `/backlog-chain-digest` | Planned |
 
 ## Requirements
 
@@ -51,12 +52,22 @@ Add `-l` to install it only for the current project. To try it once without inst
 
 ## Usage
 
-```bash
-pi --chain     # run the chain on the current project's backlog
-pi --analyst   # analysis session that can only write specs
+Open `pi` in the project as usual and type:
+
+```text
+/backlog-chain-start
 ```
 
-At session start, both flags load `.pi/chain.json`, the specs in `specsDir` and `.pi/chain/state.json`, then regenerate `backlog.md`. Problems are reported to the operator (a notification, or stderr without UI):
+It can also be passed as Pi's initial message: `pi "/backlog-chain-start"`. The extension registers no CLI flags. A command runs only after Pi's startup has finished, so the first chain session opens once every extension is ready.
+
+| Command | Effect |
+| --- | --- |
+| `/backlog-chain-start` | Starts the chain, or resumes it after a pause, a stop or a crash |
+| `/backlog-chain-next` | Internal: the chain dispatches it by itself after every batch. Typed by hand it works like `/backlog-chain-start` |
+
+Each chain session is marked with a `backlog-chain` custom entry in its session file, which lists the items it owns. Only marked sessions get the chain's behavior: the terminal title "π Chain", the footer status, the `chain_report` tool and the `backlog.md` regeneration. An ordinary `pi` session in the same project is left alone.
+
+When the chain starts, and at the start of every chain session, the extension loads `.pi/chain.json`, the specs in `specsDir` and `.pi/chain/state.json`, then regenerates `backlog.md`. Problems are reported to the operator (a notification, or stderr without UI):
 
 - An invalid `.pi/chain.json` or `state.json` stops the chain and nothing is written; the state file is never overwritten.
 - Invalid specs are summarized in one line and listed in `backlog.md`.
@@ -66,17 +77,20 @@ A missing `.pi/chain.json` means defaults, a missing specs folder means an empty
 
 ### The chain
 
-With `--chain`, once the files are loaded, the extension runs this cycle:
+`/backlog-chain-start` runs this cycle:
 
 1. It selects the next batch: the highest-priority ready item, plus ready items with the same area and mode within `pointBudget`.
 2. It marks the batch `in_progress` in `state.json` and regenerates `backlog.md`.
-3. It opens a fresh session and sends a kickoff prompt with the item specs, the instructions for the item mode and the closing rules.
+3. It opens a fresh, marked session and sends a kickoff prompt with the item specs, the instructions for the item mode and the closing rules.
 4. The session implements the items and reports each one with the `chain_report` tool: `item`, `status` (`done`, `built_awaiting_check`, `blocked_decision` or `failed`), `summary`, `decisions`, `manual_checks`, `open_questions` and `files`, all mandatory. A report is rejected for an item outside the batch or already reported. A `done` report becomes `built_awaiting_check` when the spec has `manual_check: true` or the report lists manual checks.
-5. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the next batch starts.
+5. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the session dispatches `/backlog-chain-next` for the next batch.
 
-The chain stops with a message when no item is ready. Items found `in_progress` when `pi --chain` starts, left by an interrupted run, are closed as failed attempts.
+The chain stops with a "Chain stopped" message when no item is ready. Before selecting a batch, `/backlog-chain-start` closes the items still `in_progress` as failed attempts.
 
-- **Pausing:** pressing Escape aborts the run and pauses the chain without failing the items. `/chain-next` resumes it; items of the paused batch still without a report are then closed as failed attempts.
+- **Footer status:** chain sessions show `backlog chain running...` in green while the chain works and `backlog chain paused` in grey after an abort, a stop on error, or when a chain session is reopened. The status is cleared when the chain stops on an empty queue.
+- **Pausing:** pressing Escape aborts the run and pauses the chain without failing the items. To resume, either write to the agent in the same session (for example "continue"): when that run ends, the batch is closed as usual and the chain goes on. Or run `/backlog-chain-start`: the unreported items of the paused batch are closed as failed attempts ("batch closed by /backlog-chain-start before the item was reported") and the next batch starts. While a run is going, `/backlog-chain-start` and `/backlog-chain-next` are refused with a warning.
+- **After a crash:** if Pi stops while items are `in_progress`, the next time `pi` starts in the project it warns that the chain was interrupted and pre-fills the editor with `/backlog-chain-start`; press Enter to resume. The chain never restarts by itself. Those items are closed as failed attempts ("interrupted: the chain stopped before the item was reported").
+- **Resumed and forked chain sessions:** they keep the marker, so writing to the agent in a chain session reached with `/resume` or `/fork` continues the chain when that run ends, as in the original batch session.
 - **Executor:** only `direct` is available: the chain session implements the items itself. `executor: "auto"` uses it; `"pi-subagents"` stops the chain with an error until that executor is supported.
 - **Not yet:** the extension does not run `testCommand`, start the final reviewer or commit. Until then a `done` report is recorded without independent verification, and the changes stay uncommitted in the working tree. Retries are not implemented either: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
 

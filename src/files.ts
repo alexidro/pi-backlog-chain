@@ -233,7 +233,7 @@ function invalidSpecNotices(chain: LoadedChain): Notice[] {
 }
 
 /**
- * Session start for `--chain` and `--analyst`: loads the chain files and regenerates `backlog.md`.
+ * Session start of a session marked by the chain: loads the chain files and regenerates `backlog.md`.
  * Problems become notices for the operator; filesystem errors are reported, never thrown.
  */
 export async function prepareChain(fs: FileSystem, paths: ChainPaths): Promise<PrepareResult> {

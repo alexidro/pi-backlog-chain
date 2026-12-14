@@ -1,0 +1,44 @@
+/** `customType` of the session entry that marks a session opened by the chain. */
+export const MARKER_TYPE = "backlog-chain";
+
+/** Marker of a batch session: the items it was opened for. */
+export interface BatchMarker {
+  readonly kind: "batch";
+  readonly items: readonly string[];
+}
+
+export type SessionMarker = BatchMarker;
+
+/** The fields of a Pi session entry that the marker lookup reads. */
+export interface MarkerEntry {
+  readonly type: string;
+  readonly customType?: string;
+  readonly data?: unknown;
+}
+
+export function batchMarker(items: readonly string[]): BatchMarker {
+  return { kind: "batch", items: [...items] };
+}
+
+const isItemList = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && id.length > 0);
+
+function parseMarker(data: unknown): SessionMarker | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const { kind, items } = data as { kind?: unknown; items?: unknown };
+  return kind === "batch" && isItemList(items) ? batchMarker(items) : undefined;
+}
+
+/**
+ * The marker of a session: the last valid `backlog-chain` custom entry, or undefined for an ordinary session.
+ * An entry with malformed data does not mark the session.
+ */
+export function readMarker(entries: readonly MarkerEntry[]): SessionMarker | undefined {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry?.type !== "custom" || entry.customType !== MARKER_TYPE) continue;
+    const marker = parseMarker(entry.data);
+    if (marker) return marker;
+  }
+  return undefined;
+}

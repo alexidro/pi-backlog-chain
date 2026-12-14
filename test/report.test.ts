@@ -1,16 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLOSED_BY_START_REASON,
+  INTERRUPTED_REASON,
   MISSING_REPORT_REASON,
   applyReport,
+  batchInProgress,
   closeBatch,
+  closeLeftovers,
   currentBatch,
   kickoffFailed,
   kickoffFailedReason,
+  leftoverMarker,
+  leftoverReason,
   revertBatch,
   startBatch,
+  validateBatchMember,
   validateReport,
   type ChainReport,
 } from "../src/report.ts";
+import { batchMarker } from "../src/marker.ts";
 import { EMPTY_STATE, setItemState } from "../src/state.ts";
 import { chainReport, stateWith } from "./helpers.ts";
 
@@ -59,6 +67,19 @@ describe("revertBatch", () => {
     const started = startBatch(previous, ["A", "B"], NOW);
 
     expect(revertBatch(started, ["A", "B"], previous)).toEqual(previous);
+  });
+});
+
+describe("validateBatchMember", () => {
+  it("accepts an item of the session's batch", () => {
+    expect(validateBatchMember(["A", "B"], "B")).toEqual({ ok: true });
+  });
+
+  it("rejects an item outside the session's batch, naming the batch", () => {
+    expect(validateBatchMember(["A", "B"], "C")).toEqual({
+      ok: false,
+      error: "C is not an item of this session's batch (A, B)",
+    });
   });
 });
 
@@ -198,10 +219,81 @@ describe("closeBatch", () => {
     expect(result.state.items.B).toEqual(state.items.B);
   });
 
+  it("stores the reason it is given, distinct per cause", () => {
+    const { state } = closeBatch(inProgress(["A"]), ["A"], CLOSED_BY_START_REASON, NOW);
+
+    expect(state.items.A?.reason).toBe("batch closed by /backlog-chain-start before the item was reported");
+    expect(CLOSED_BY_START_REASON).not.toBe(MISSING_REPORT_REASON);
+  });
+
   it("changes nothing when every item is reported", () => {
     const state = stateWith({ A: "done" });
 
     expect(closeBatch(state, ["A", "Z"], MISSING_REPORT_REASON, NOW)).toEqual({ state, closed: [] });
+  });
+});
+
+describe("batchInProgress", () => {
+  it("is true while one of the items is still in_progress", () => {
+    expect(batchInProgress(stateWith({ A: "done", B: "in_progress" }), ["A", "B"])).toBe(true);
+  });
+
+  it("is false once every item is reported or closed, and for an empty batch", () => {
+    const state = stateWith({ A: "done", B: "failed", C: "in_progress" });
+
+    expect(batchInProgress(state, ["A", "B"])).toBe(false);
+    expect(batchInProgress(state, ["Z"])).toBe(false);
+    expect(batchInProgress(state, [])).toBe(false);
+  });
+});
+
+describe("leftoverReason", () => {
+  it("closes the items of the current batch session as closed by /backlog-chain-start", () => {
+    expect(leftoverReason(batchMarker(["A", "B"]), "B")).toBe(
+      "batch closed by /backlog-chain-start before the item was reported",
+    );
+  });
+
+  it("closes items as interrupted in an unmarked session or a session of another batch", () => {
+    expect(leftoverReason(undefined, "A")).toBe("interrupted: the chain stopped before the item was reported");
+    expect(leftoverReason(batchMarker(["B"]), "A")).toBe(INTERRUPTED_REASON);
+  });
+});
+
+describe("leftoverMarker", () => {
+  it("drops the marker of a session opened at Pi's startup, so its leftovers count as interrupted", () => {
+    const marker = batchMarker(["A"]);
+
+    expect(leftoverMarker(marker, "startup")).toBeUndefined();
+    expect(leftoverReason(leftoverMarker(marker, "startup"), "A")).toBe(INTERRUPTED_REASON);
+  });
+
+  it("keeps the session marker after any other session start", () => {
+    const marker = batchMarker(["A"]);
+
+    for (const reason of ["new", "reload", "resume", "fork"]) expect(leftoverMarker(marker, reason)).toBe(marker);
+    expect(leftoverMarker(undefined, "new")).toBeUndefined();
+  });
+});
+
+describe("closeLeftovers", () => {
+  it("closes every in_progress item as a failed attempt with its own reason", () => {
+    const state = setItemState(inProgress(["A", "B"], 1), "Z", { status: "done", attempts: 1, updatedAt: T0 });
+    const result = closeLeftovers(state, batchMarker(["B"]), NOW);
+
+    expect(result.closed).toEqual([
+      { id: "A", reason: INTERRUPTED_REASON },
+      { id: "B", reason: CLOSED_BY_START_REASON },
+    ]);
+    expect(result.state.items.A).toEqual({ status: "failed", reason: INTERRUPTED_REASON, attempts: 2, updatedAt: NOW });
+    expect(result.state.items.B).toEqual({ status: "failed", reason: CLOSED_BY_START_REASON, attempts: 2, updatedAt: NOW });
+    expect(result.state.items.Z).toEqual(state.items.Z);
+  });
+
+  it("changes nothing without in_progress items", () => {
+    const state = stateWith({ A: "done" });
+
+    expect(closeLeftovers(state, undefined, NOW)).toEqual({ state, closed: [] });
   });
 });
 
