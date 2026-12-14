@@ -28,9 +28,9 @@ import {
   closeBatch,
   closeLeftovers,
   currentBatch,
+  isLiveBatchSession,
   kickoffFailed,
   kickoffFailedReason,
-  leftoverMarker,
   revertBatch,
   startBatch,
   validateBatchMember,
@@ -114,7 +114,6 @@ const stopMessage = (chain: LoadedChain): string => {
  * failed attempts and the chain stops. Runs after the switch, so it uses only the fresh `ctx`.
  */
 async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[], message: string) {
-  showPaused(fresh);
   try {
     const paths = chainPaths(fresh);
     const chain = await loadOrThrow(paths);
@@ -125,11 +124,13 @@ async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[],
       return;
     }
     await persist(paths, chain, state);
+    showPaused(fresh);
     report(fresh, {
       level: "error",
       message: `Chain stopped: could not send the kickoff (${message}); ${closed.join(", ")} closed as failed attempt(s). Run ${START_COMMAND} to resume.`,
     });
   } catch (error) {
+    showPaused(fresh);
     report(fresh, {
       level: "error",
       message: `Chain stopped: could not send the kickoff (${message}) nor close ${ids.join(", ")}: ${errorText(error)}`,
@@ -165,13 +166,18 @@ async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
 export default function (pi: ExtensionAPI) {
   /** Marker of this session, read at session start; undefined in ordinary sessions. */
   let marker: SessionMarker | undefined;
-  /** Marker that decides the reason of the leftovers closed in this session (see `leftoverMarker`). */
+  /**
+   * Marker passed to `leftoverReason` for the leftovers closed in this session: the session's own marker in a live
+   * batch session (see `isLiveBatchSession`), undefined anywhere else, so those leftovers count as interrupted.
+   */
   let leftoverSessionMarker: SessionMarker | undefined;
   /** True while a chain command prepares and opens a session in this instance. */
   let cycleRunning = false;
   /**
-   * True in a batch session while the chain goes on from it: set at session start, cleared when the chain stops
-   * here, so that chatting with the agent afterwards does not restart it.
+   * True in a batch session while the chain goes on from it: set at the start of a live batch session (see
+   * `isLiveBatchSession`), cleared when the chain stops here, so that chatting with the agent afterwards does not
+   * restart it. A batch session reopened with `pi -c`, /resume or /fork never sets it: the chain resumes only
+   * through /backlog-chain-start.
    */
   let chainActive = false;
 
@@ -340,7 +346,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (event, ctx) => {
     marker = readMarker(ctx.sessionManager.getEntries());
-    leftoverSessionMarker = leftoverMarker(marker, event.reason);
+    const live = isLiveBatchSession(event.reason);
+    leftoverSessionMarker = live ? marker : undefined;
+    chainActive = false;
     const offersResume = event.reason === "startup" && ctx.hasUI;
     if (!marker) {
       // An ordinary session is left alone; only Pi's startup offers to resume an interrupted chain.
@@ -356,16 +364,18 @@ export default function (pi: ExtensionAPI) {
     for (const notice of notices) report(ctx, notice);
     if (!chain) return;
     registerChainReport(marker.items);
-    chainActive = true;
-    // Only a session the chain has just opened is running: a batch session reopened (`pi -c`, /resume, /reload)
-    // waits for the operator, and agent_start turns the status green on the next run.
+    // A live batch session goes on with the chain; one reopened (`pi -c`, /resume, /fork) keeps its tool and grey
+    // status but stays out of the chain until /backlog-chain-start.
+    chainActive = live;
+    // Only a session the chain has just opened is running: any other one waits for the operator, and in a reloaded
+    // one agent_start turns the status green on the next run.
     if (event.reason === "new") showRunning(ctx);
     else showPaused(ctx);
     if (offersResume) offerResume(ctx, chain.state);
   });
 
   pi.on("agent_start", async (_event, ctx) => {
-    // The operator continues a paused batch by writing to the agent.
+    // In a live batch session the operator continues a paused batch by writing to the agent.
     if (marker && chainActive) showRunning(ctx);
   });
 

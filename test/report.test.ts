@@ -4,13 +4,12 @@ import {
   INTERRUPTED_REASON,
   MISSING_REPORT_REASON,
   applyReport,
-  batchInProgress,
   closeBatch,
   closeLeftovers,
   currentBatch,
   kickoffFailed,
+  isLiveBatchSession,
   kickoffFailedReason,
-  leftoverMarker,
   leftoverReason,
   revertBatch,
   startBatch,
@@ -233,20 +232,6 @@ describe("closeBatch", () => {
   });
 });
 
-describe("batchInProgress", () => {
-  it("is true while one of the items is still in_progress", () => {
-    expect(batchInProgress(stateWith({ A: "done", B: "in_progress" }), ["A", "B"])).toBe(true);
-  });
-
-  it("is false once every item is reported or closed, and for an empty batch", () => {
-    const state = stateWith({ A: "done", B: "failed", C: "in_progress" });
-
-    expect(batchInProgress(state, ["A", "B"])).toBe(false);
-    expect(batchInProgress(state, ["Z"])).toBe(false);
-    expect(batchInProgress(state, [])).toBe(false);
-  });
-});
-
 describe("leftoverReason", () => {
   it("closes the items of the current batch session as closed by /backlog-chain-start", () => {
     expect(leftoverReason(batchMarker(["A", "B"]), "B")).toBe(
@@ -260,19 +245,14 @@ describe("leftoverReason", () => {
   });
 });
 
-describe("leftoverMarker", () => {
-  it("drops the marker of a session opened at Pi's startup, so its leftovers count as interrupted", () => {
-    const marker = batchMarker(["A"]);
-
-    expect(leftoverMarker(marker, "startup")).toBeUndefined();
-    expect(leftoverReason(leftoverMarker(marker, "startup"), "A")).toBe(INTERRUPTED_REASON);
+describe("isLiveBatchSession", () => {
+  it("is true for a session the chain has just opened or that was reloaded in the same Pi process", () => {
+    expect(isLiveBatchSession("new")).toBe(true);
+    expect(isLiveBatchSession("reload")).toBe(true);
   });
 
-  it("keeps the session marker after any other session start", () => {
-    const marker = batchMarker(["A"]);
-
-    for (const reason of ["new", "reload", "resume", "fork"]) expect(leftoverMarker(marker, reason)).toBe(marker);
-    expect(leftoverMarker(undefined, "new")).toBeUndefined();
+  it("is false for a session reopened at Pi's startup, through /resume or through /fork", () => {
+    for (const reason of ["startup", "resume", "fork"]) expect(isLiveBatchSession(reason)).toBe(false);
   });
 });
 

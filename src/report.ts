@@ -55,11 +55,6 @@ export function currentBatch(state: ChainState): string[] {
     .sort();
 }
 
-/** True when at least one of the given items is still `in_progress`, i.e. still waiting for its report. */
-export function batchInProgress(state: ChainState, ids: readonly string[]): boolean {
-  return ids.some((id) => state.items[id]?.status === "in_progress");
-}
-
 /** Marks the batch items `in_progress`, keeping their previous attempt count. */
 export function startBatch(state: ChainState, ids: readonly string[], now: string): ChainState {
   return ids.reduce(
@@ -161,15 +156,14 @@ export function leftoverReason(marker: SessionMarker | undefined, itemId: string
 }
 
 /**
- * The marker `/backlog-chain-start` passes to `leftoverReason` in a session. At Pi's startup no batch can have been
- * paused in this process, so a batch session reopened then (`pi -c`, `pi --session <file>`) gets no marker and its
- * leftovers are closed as interrupted; after any other session start it is the session's own marker.
+ * True when a batch session that starts for this `session_start` reason is live, i.e. the chain works in it: "new"
+ * (the chain has just opened it) or "reload" (the same session in the same Pi process). A batch session reopened
+ * otherwise ("startup" with `pi -c`, "resume", "fork") only waits for `/backlog-chain-start`: writing to its agent
+ * does not restart the chain, and its leftovers are closed as interrupted, since no batch was paused there by this
+ * Pi process.
  */
-export function leftoverMarker(
-  marker: SessionMarker | undefined,
-  sessionStartReason: string,
-): SessionMarker | undefined {
-  return sessionStartReason === "startup" ? undefined : marker;
+export function isLiveBatchSession(sessionStartReason: string): boolean {
+  return sessionStartReason === "new" || sessionStartReason === "reload";
 }
 
 export interface ClosedLeftover {
