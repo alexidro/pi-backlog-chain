@@ -69,17 +69,18 @@ export const DEFAULT_CONFIG: ChainConfig = {
   retry: { maxAttempts: 3, backoffMinutes: [1, 5, 15], quotaPollMinutes: 30 },
 };
 
-type Validator = (value: unknown, path: string) => string[];
+/** Returns the errors of a value found at `path` (dotted, empty for the root). */
+export type Validator = (value: unknown, path: string) => string[];
 
 /** A nested object whose present keys are validated; unknown keys are errors to catch typos. */
 type Schema = { readonly [key: string]: Validator };
 
-const check =
+export const check =
   (isValid: (value: unknown) => boolean, expected: string): Validator =>
   (value, path) =>
     isValid(value) ? [] : [`${path} must be ${expected}`];
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const isPositiveNumber = (value: unknown): boolean =>
@@ -92,11 +93,11 @@ const positiveNumberList = check(
   (v) => Array.isArray(v) && v.length > 0 && v.every(isPositiveNumber),
   "a non-empty array of positive numbers",
 );
-const oneOf = (values: readonly string[]): Validator =>
+export const oneOf = (values: readonly string[]): Validator =>
   check((v) => values.includes(v as string), `one of ${values.join(", ")}`);
 const boolean = check((v) => typeof v === "boolean", "a boolean");
 
-const object =
+export const object =
   (schema: Schema): Validator =>
   (value, path) => {
     if (!isRecord(value)) return [`${path} must be an object`];
@@ -128,11 +129,10 @@ const section = <T extends object>(defaults: T, raw: unknown): T =>
   ({ ...defaults, ...(isRecord(raw) ? raw : {}) }) as T;
 
 /**
- * Merges a raw `.pi/chain.json` value over the defaults.
- * `undefined` (missing file) yields the defaults; invalid input yields every error found.
+ * Merges a raw `.pi/chain.json` value over the defaults; invalid input yields every error found.
+ * A missing file is not a config: the project is not initialized (see `loadConfig`).
  */
 export function resolveConfig(raw: unknown): ConfigResult {
-  if (raw === undefined) return { ok: true, config: DEFAULT_CONFIG };
   if (!isRecord(raw)) return { ok: false, errors: ["config must be a JSON object"] };
 
   const errors = CONFIG_SCHEMA(raw, "");

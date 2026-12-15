@@ -22,11 +22,11 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | --- | --- |
 | `/backlog-chain-start` command, session markers, terminal title and footer status in chain sessions | Done |
 | Resume prompt after a crash | Done |
-| `.pi/chain.json` loading, validation and defaults at session start | Done |
+| `.pi/chain.json` loading and validation at session start | Done |
 | File layer: specs and `state.json` loading, atomic writes, `backlog.md` regeneration at session start | Done |
 | Batch selection and session cycle (one fresh session per batch, `chain_report`) | Done |
 | `direct` executor | Done |
-| Interactive setup, `/backlog-chain-setup` and `/backlog-chain-config` | Planned |
+| Interactive setup, `/backlog-chain-setup` and `/backlog-chain-config`, global settings file | Done |
 | Verification by the extension (tests, final reviewer) and one commit per item | Done |
 | `pi-subagents` executor | Planned |
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Planned |
@@ -63,6 +63,8 @@ It can also be passed as Pi's initial message: `pi "/backlog-chain-start"`. The 
 
 | Command | Effect |
 | --- | --- |
+| `/backlog-chain-setup` | Initializes the project: guided questions, then writes `.pi/chain.json`, the specs guide and template, and `backlog.md` |
+| `/backlog-chain-config` | Changes the settings of an initialized project, starting from the current values |
 | `/backlog-chain-start` | Starts the chain, or resumes it after a pause, a stop or a crash |
 | `/backlog-chain-next` | Internal: the chain dispatches it by itself after every batch. Typed by hand it works like `/backlog-chain-start` |
 
@@ -74,7 +76,24 @@ When the chain starts, and at the start of every chain session, the extension lo
 - Invalid specs are summarized in one line and listed in `backlog.md`.
 - In a project that Pi does not trust, no chain file is read.
 
-A missing `.pi/chain.json` means defaults, a missing specs folder means an empty backlog and a missing `state.json` means no stored states.
+A missing specs folder means an empty backlog and a missing `state.json` means no stored states. A missing `.pi/chain.json` means the project is not initialized (see below).
+
+### Setup and configuration
+
+A project without `.pi/chain.json` is not initialized, and every command except `/backlog-chain-setup` refuses to run in it. With the interactive TUI the command offers a dialog, "Run setup now" (selected, so Enter runs it) or "Cancel", and continues after a completed setup (for example `/backlog-chain-start` then starts the chain). Without a UI it only reports "Project not initialized: run /backlog-chain-setup first". Ordinary sessions in an uninitialized project show nothing.
+
+`/backlog-chain-setup` needs the interactive TUI (without it, nothing is written). In order:
+
+1. A project that already has `.pi/chain.json` is pointed to `/backlog-chain-config`.
+2. "Use defaults", "Configure step by step" or "Cancel". Step by step asks one question per option, grouped by topic, with the default shown; an empty answer keeps it and an invalid answer repeats the question with the error. `review.model` offers the models available in Pi plus "same as the session"; `agents` is free text; `agents` and `review.enabled` are skipped with the `direct` executor.
+3. If `~/.pi/agent/chain.json` is missing, the weekly quota reset is asked once (it can be skipped).
+4. If `specsDir` already holds spec files, a summary shows how many have backlog-chain metadata, how many have none (they would all be treated as ready work, even if already done) and how many are invalid. Choices: use another folder, use this folder and mark the existing files as done (recorded in `.pi/chain/state.json` as "existing at setup"), use it as is, or cancel. Your files are never modified. Specs kept in other folders are neither used nor converted.
+5. If the `backlog` path names an existing file that the chain did not generate, you choose another path or cancel: such a file is never overwritten.
+6. A summary and a confirmation, then the setup writes `README.md` (a short guide to the spec format) and `_template.md` in `specsDir` (never overwriting existing files), `backlog.md`, optionally a `.gitignore` entry for `.pi/chain/` (after asking; commit it before the chain runs a batch), and `.pi/chain.json` last with every field explicit. Cancel at any point writes nothing.
+
+`/backlog-chain-config` asks the same questions starting from the current values, shows a summary and rewrites `.pi/chain.json` after confirmation. It never touches specs or state.
+
+`README.md` and files whose name starts with `_` in `specsDir` are not items: the folder can hold a guide and a template next to the specs, and the watcher ignores them.
 
 ### The chain
 
@@ -146,7 +165,7 @@ What to build, constraints and acceptance criteria.
 
 ### Configuration
 
-Per-project settings live in `.pi/chain.json`. Every field is optional, and unknown keys are rejected to catch typos. Committing the file is recommended.
+Per-project settings live in `.pi/chain.json`, written by `/backlog-chain-setup`. The file marks the project as initialized. Inside it every field is optional (a missing field takes its default), and unknown keys are rejected to catch typos. Committing the file is recommended.
 
 The paths (`backlog`, `specsDir`, `analystStagingDir`, `logsDir`) are relative to the project and must stay inside it: absolute paths and paths escaping with `..` are rejected. `backlog` must name a file and cannot point at `.pi/chain.json` or inside `.pi/chain/`. Backslashes are read as `/`.
 
@@ -182,6 +201,16 @@ The paths (`backlog`, `specsDir`, `analystStagingDir`, `logsDir`) are relative t
 | `retry.maxAttempts` | `3` | Attempts before an item becomes `failed` |
 | `retry.backoffMinutes` | `[1, 5, 15]` | Wait before each retry; the last value repeats |
 | `retry.quotaPollMinutes` | `30` | Retry interval when a quota block gives no reset time |
+
+Account-wide settings live in `~/.pi/agent/chain.json`, asked by the setup when the file is missing. Unknown keys are rejected here too.
+
+```json
+{
+  "quotaWeeklyReset": { "day": "monday", "time": "09:00", "timezone": "Europe/Rome" }
+}
+```
+
+`day` is a weekday name in English, `time` is `HH:MM` and `timezone` an IANA name; all three are required together. An empty `{}` means no weekly reset. The value is stored now and used once quota handling is built.
 
 ## Security
 

@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import {
+  NOT_INITIALIZED_MESSAGE,
+  checkConfig,
+  isInitialized,
+  isSpecFileName,
   loadChain,
+  loadConfig,
+  loadState,
   lockPath,
   nodeFileSystem,
   prepareChain,
@@ -19,16 +25,25 @@ const paths = { root: "/project", configDir: ".pi" };
 const CONFIG = "/project/.pi/chain.json";
 const STATE = "/project/.pi/chain/state.json";
 const spec = (frontmatter: string) => `---\n${frontmatter}\n---\n\n# Title\n`;
+/** An initialized project with the default settings. */
+const initialized = (files: Record<string, string> = {}): Record<string, string> => ({ [CONFIG]: "{}", ...files });
 
 const loaded = async (files: Record<string, string>): Promise<LoadedChain> => {
-  const result = await loadChain(memoryFs(files).fs, paths);
+  const result = await loadChain(memoryFs(initialized(files)).fs, paths);
   if (result.kind !== "ok") throw new Error(`expected ok, got ${result.kind}`);
   return result.chain;
 };
 
 describe("loadChain", () => {
-  it("uses defaults when config, specs folder and state are missing", async () => {
-    const { fs, ops } = memoryFs();
+  it("reports a project without chain.json as not initialized, reading nothing else", async () => {
+    const { fs, ops } = memoryFs({ [STATE]: "{", "/project/docs/specs/A.md": spec("size: S") });
+
+    expect(await loadChain(fs, paths)).toEqual({ kind: "not_initialized" });
+    expect(ops).toEqual([]);
+  });
+
+  it("uses defaults when the config is empty and the specs folder and state are missing", async () => {
+    const { fs, ops } = memoryFs(initialized());
 
     expect(await loadChain(fs, paths)).toEqual({
       kind: "ok",
@@ -134,6 +149,18 @@ describe("loadChain", () => {
     expect(chain.invalid).toEqual([{ id: "BAD", errors: ["size must be one of S, M, L"] }]);
   });
 
+  it("ignores README.md and files starting with _ in the specs folder", async () => {
+    const chain = await loaded({
+      "/project/docs/specs/A.md": spec("size: S"),
+      "/project/docs/specs/README.md": "# Guide\n",
+      "/project/docs/specs/_template.md": spec("size: XL"),
+      "/project/docs/specs/_draft.md": "# Draft\n",
+    });
+
+    expect(chain.items).toEqual([item("A", { size: "S" })]);
+    expect(chain.invalid).toEqual([]);
+  });
+
   it("reads specs from the configured folder", async () => {
     const chain = await loaded({
       [CONFIG]: JSON.stringify({ specsDir: "items" }),
@@ -154,13 +181,76 @@ describe("loadChain", () => {
     ["not JSON", "{", /^\.pi\/chain\/state\.json is not valid JSON: /],
     ["schema-invalid", JSON.stringify({ version: 2, items: {} }), /^state must be an object with version 1/],
   ])("rejects a %s state without writing anything", async (_name, text, error) => {
-    const { fs, files, ops } = memoryFs({ [STATE]: text });
+    const { fs, files, ops } = memoryFs(initialized({ [STATE]: text }));
     const result = await loadChain(fs, paths);
 
     expect(result.kind).toBe("state_error");
     expect(result.kind === "state_error" && result.errors[0]).toMatch(error);
     expect(ops).toEqual([]);
     expect(files.get(STATE)).toBe(text);
+  });
+});
+
+describe("loadConfig", () => {
+  it("reports a missing chain.json as not initialized", async () => {
+    expect(await loadConfig(memoryFs().fs, paths)).toEqual({ kind: "not_initialized" });
+  });
+
+  it("loads chain.json alone, even next to an invalid state", async () => {
+    const { fs } = memoryFs({ [CONFIG]: JSON.stringify({ pointBudget: 4 }), [STATE]: "{" });
+
+    expect(await loadConfig(fs, paths)).toEqual({ kind: "ok", config: { ...DEFAULT_CONFIG, pointBudget: 4 } });
+  });
+
+  it.each([
+    [{ pointBudget: 0 }, "pointBudget must be a positive number"],
+    [{ logsDir: "/logs" }, "logsDir must be a relative path inside the project"],
+  ])("reports schema and path errors: %j", async (raw, error) => {
+    const { fs } = memoryFs({ [CONFIG]: JSON.stringify(raw) });
+
+    expect(await loadConfig(fs, paths)).toEqual({ kind: "config_error", errors: [error] });
+  });
+});
+
+describe("checkConfig", () => {
+  it("applies the schema, the path rules and the slash normalization without I/O", () => {
+    expect(checkConfig({ specsDir: "docs\\items" }, ".pi")).toEqual({
+      ok: true,
+      config: { ...DEFAULT_CONFIG, specsDir: "docs/items" },
+    });
+    expect(checkConfig({ backlog: ".pi/chain.json" }, ".pi")).toEqual({
+      ok: false,
+      errors: ["backlog must not overwrite the chain's own files (.pi/chain.json, .pi/chain/)"],
+    });
+    expect(checkConfig(undefined, ".pi")).toEqual({ ok: false, errors: ["config must be a JSON object"] });
+  });
+});
+
+describe("isInitialized", () => {
+  it("is true only when chain.json exists", async () => {
+    expect(await isInitialized(memoryFs().fs, paths)).toBe(false);
+    expect(await isInitialized(memoryFs(initialized()).fs, paths)).toBe(true);
+  });
+});
+
+describe("loadState", () => {
+  it("reads a missing state as empty and reports an invalid one", async () => {
+    expect(await loadState(memoryFs().fs, paths)).toEqual({ ok: true, state: EMPTY_STATE });
+    expect(await loadState(memoryFs({ [STATE]: "{" }).fs, paths)).toMatchObject({ ok: false });
+  });
+});
+
+describe("isSpecFileName", () => {
+  it.each([
+    ["A.md", true],
+    ["readme.md", true],
+    ["README.md", false],
+    ["_template.md", false],
+    ["_x.md", false],
+    ["A_01.md", true],
+    ["A.txt", false],
+  ])("%s is a spec file: %s", (name, expected) => {
+    expect(isSpecFileName(name)).toBe(expected);
   });
 });
 
@@ -254,7 +344,7 @@ describe("regenerateBacklog", () => {
 
 describe("prepareChain", () => {
   it("regenerates the backlog and returns the chain", async () => {
-    const { fs, files } = memoryFs({ "/project/docs/specs/A.md": spec("size: S") });
+    const { fs, files } = memoryFs(initialized({ "/project/docs/specs/A.md": spec("size: S") }));
     const result = await prepareChain(fs, paths);
 
     expect(result.notices).toEqual([]);
@@ -263,15 +353,26 @@ describe("prepareChain", () => {
   });
 
   it("summarizes invalid specs in one warning and still regenerates the backlog", async () => {
-    const { fs, files } = memoryFs({
-      "/project/docs/specs/A.md": spec("size: XL"),
-      "/project/docs/specs/B.md": spec("mode: fast"),
-    });
+    const { fs, files } = memoryFs(
+      initialized({
+        "/project/docs/specs/A.md": spec("size: XL"),
+        "/project/docs/specs/B.md": spec("mode: fast"),
+      }),
+    );
     const result = await prepareChain(fs, paths);
 
     expect(result.notices).toEqual([{ level: "warning", message: "2 invalid spec(s): A, B (see backlog.md)" }]);
     expect(result.chain).toBeDefined();
     expect(files.get("/project/backlog.md")).toContain("invalid spec");
+  });
+
+  it("does not start or write anything in a project that is not initialized", async () => {
+    const { fs, ops } = memoryFs({ "/project/docs/specs/A.md": spec("size: S") });
+
+    expect(await prepareChain(fs, paths)).toEqual({
+      notices: [{ level: "error", message: `Chain not started: ${NOT_INITIALIZED_MESSAGE}` }],
+    });
+    expect(ops).toEqual([]);
   });
 
   it("does not start or write anything on a config error", async () => {
@@ -284,7 +385,7 @@ describe("prepareChain", () => {
   });
 
   it("does not start or write anything on an invalid state", async () => {
-    const { fs, ops } = memoryFs({ [STATE]: "null" });
+    const { fs, ops } = memoryFs(initialized({ [STATE]: "null" }));
     const result = await prepareChain(fs, paths);
 
     expect(result.chain).toBeUndefined();
@@ -299,7 +400,7 @@ describe("prepareChain", () => {
   });
 
   it("reports filesystem errors instead of throwing", async () => {
-    const { fs } = memoryFs({}, { write: "/project/.backlog.md.tmp" });
+    const { fs } = memoryFs(initialized(), { write: "/project/.backlog.md.tmp" });
     const result = await prepareChain(fs, paths);
 
     expect(result).toEqual({

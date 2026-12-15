@@ -2,10 +2,6 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG, resolveConfig } from "../src/config.ts";
 
 describe("resolveConfig", () => {
-  it("returns the defaults when the config file is missing", () => {
-    expect(resolveConfig(undefined)).toEqual({ ok: true, config: DEFAULT_CONFIG });
-  });
-
   it("returns the defaults for an empty object", () => {
     expect(resolveConfig({})).toEqual({ ok: true, config: DEFAULT_CONFIG });
   });
@@ -61,7 +57,7 @@ describe("resolveConfig", () => {
     expect(resolveConfig(full)).toEqual({ ok: true, config: full });
   });
 
-  it.each([null, [], "config", 42])("rejects a non-object config: %j", (raw) => {
+  it.each([undefined, null, [], "config", 42])("rejects a non-object config: %j", (raw) => {
     expect(resolveConfig(raw)).toEqual({ ok: false, errors: ["config must be a JSON object"] });
   });
 

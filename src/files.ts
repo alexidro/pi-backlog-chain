@@ -3,7 +3,7 @@ import { basename, dirname, join, posix, win32 } from "node:path";
 import { resolveConfig, type ChainConfig, type ConfigResult } from "./config.ts";
 import { parseItem, type Item } from "./item.ts";
 import { renderBacklog } from "./backlog.ts";
-import { parseState, serializeState, type ChainState } from "./state.ts";
+import { parseState, serializeState, type ChainState, type StateResult } from "./state.ts";
 import { computeStatuses, type InvalidItem } from "./status.ts";
 
 /** The filesystem operations the file layer needs, so tests can pass an in-memory fake. */
@@ -48,6 +48,8 @@ export interface LoadedChain {
 
 export type LoadResult =
   | { readonly kind: "ok"; readonly chain: LoadedChain }
+  /** No `chain.json`: the project has not been set up, nothing else is read. */
+  | { readonly kind: "not_initialized" }
   /** The chain must not start. */
   | { readonly kind: "config_error"; readonly errors: readonly string[] }
   /** The chain must not start and `state.json` must not be overwritten. */
@@ -114,7 +116,7 @@ export function nodeFileSystem(fsp: NodeFsPromises, uniqueSuffix: () => string =
   };
 }
 
-const configPath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain.json");
+export const configPath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain.json");
 const statePath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain", "state.json");
 /** The shared lock file; its location is fixed, like `state.json`. */
 export const lockPath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain", "lock");
@@ -125,7 +127,7 @@ export const stateFileName = (paths: ChainPaths) => posix.join(paths.configDir, 
 
 type JsonResult = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: string };
 
-/** Parses a file's text as JSON; a missing file (null) is `undefined`, which the validators read as defaults. */
+/** Parses a file's text as JSON; a missing file (null) is `undefined`. */
 function parseJsonFile(text: string | null, name: string): JsonResult {
   if (text === null) return { ok: true, value: undefined };
   try {
@@ -157,39 +159,83 @@ function isInsideProject(path: string): boolean {
 }
 
 /** True when the backlog path would overwrite `chain.json` or something under the chain's own folder. */
-function isChainFile(backlog: string, paths: ChainPaths): boolean {
+function isChainFile(backlog: string, configDir: string): boolean {
   const normalized = posix.normalize(backlog);
-  const chainDir = posix.join(paths.configDir, "chain");
-  return normalized === configFileName(paths) || normalized === chainDir || normalized.startsWith(`${chainDir}/`);
+  const chainDir = posix.join(configDir, "chain");
+  return normalized === posix.join(configDir, "chain.json") || normalized === chainDir || normalized.startsWith(`${chainDir}/`);
 }
 
-function backlogPathErrors(backlog: string, paths: ChainPaths): string[] {
+function backlogPathErrors(backlog: string, configDir: string): string[] {
   const normalized = posix.normalize(backlog);
   if (normalized === "." || normalized.endsWith("/")) return ["backlog must be a file path inside the project"];
-  if (isChainFile(backlog, paths)) {
-    return [`backlog must not overwrite the chain's own files (${configFileName(paths)}, ${paths.configDir}/chain/)`];
+  if (isChainFile(backlog, configDir)) {
+    return [`backlog must not overwrite the chain's own files (${configDir}/chain.json, ${configDir}/chain/)`];
   }
   return [];
 }
 
-function projectPathErrors(config: ChainConfig, paths: ChainPaths): string[] {
+function projectPathErrors(config: ChainConfig, configDir: string): string[] {
   const outside = PROJECT_PATH_KEYS.filter((key) => !isInsideProject(config[key]));
   const errors = outside.map((key) => `${key} must be a relative path inside the project`);
-  return outside.includes("backlog") ? errors : [...backlogPathErrors(config.backlog, paths), ...errors];
+  return outside.includes("backlog") ? errors : [...backlogPathErrors(config.backlog, configDir), ...errors];
 }
 
-async function loadConfig(fs: FileSystem, paths: ChainPaths): Promise<ConfigResult> {
-  const json = parseJsonFile(await fs.readText(configPath(paths)), configFileName(paths));
-  if (!json.ok) return { ok: false, errors: [json.error] };
-  const result = resolveConfig(json.value);
+/**
+ * Validates a parsed `chain.json` value with the schema (`resolveConfig`) and the path rules, and normalizes its
+ * paths to `/`. `configDir` is the project's Pi folder name (`.pi`). No I/O.
+ */
+export function checkConfig(raw: unknown, configDir: string): ConfigResult {
+  const result = resolveConfig(raw);
   if (!result.ok) return result;
   const config = withForwardSlashes(result.config);
-  const errors = projectPathErrors(config, paths);
+  const errors = projectPathErrors(config, configDir);
   return errors.length > 0 ? { ok: false, errors } : { ok: true, config };
 }
 
-async function loadSpecs(fs: FileSystem, specsDir: string): Promise<Pick<LoadedChain, "items" | "invalid">> {
-  const names = ((await fs.listDir(specsDir)) ?? []).filter((name) => name.endsWith(".md")).sort();
+export type ConfigLoadResult =
+  | { readonly kind: "ok"; readonly config: ChainConfig }
+  | { readonly kind: "not_initialized" }
+  | { readonly kind: "config_error"; readonly errors: readonly string[] };
+
+/** What a command reports when `chain.json` is missing. */
+export const NOT_INITIALIZED_MESSAGE = "Project not initialized: run /backlog-chain-setup first";
+
+/** True when `chain.json` exists: the project has been set up. */
+export async function isInitialized(fs: FileSystem, paths: ChainPaths): Promise<boolean> {
+  return (await fs.readText(configPath(paths))) !== null;
+}
+
+/** Loads and validates `chain.json` alone. A missing file means the project is not initialized. */
+export async function loadConfig(fs: FileSystem, paths: ChainPaths): Promise<ConfigLoadResult> {
+  const text = await fs.readText(configPath(paths));
+  if (text === null) return { kind: "not_initialized" };
+  const json = parseJsonFile(text, configFileName(paths));
+  if (!json.ok) return { kind: "config_error", errors: [json.error] };
+  const result = checkConfig(json.value, paths.configDir);
+  return result.ok ? { kind: "ok", config: result.config } : { kind: "config_error", errors: result.errors };
+}
+
+/** Loads and validates `state.json`; a missing file is the empty state. */
+export async function loadState(fs: FileSystem, paths: ChainPaths): Promise<StateResult> {
+  const json = parseJsonFile(await fs.readText(statePath(paths)), stateFileName(paths));
+  return json.ok ? parseState(json.value) : { ok: false, errors: [json.error] };
+}
+
+/**
+ * True for a file name in `specsDir` that is an item spec: a `.md` file other than `README.md` and the files whose
+ * name starts with `_` (such as `_template.md`), so the folder can hold a guide and a template.
+ */
+export const isSpecFileName = (name: string): boolean =>
+  name.endsWith(".md") && name !== "README.md" && !name.startsWith("_");
+
+/** Lists the spec file names in a folder, sorted; an empty list when the folder does not exist. */
+export async function listSpecFiles(fs: FileSystem, specsDir: string): Promise<string[]> {
+  return ((await fs.listDir(specsDir)) ?? []).filter(isSpecFileName).sort();
+}
+
+/** Loads the item specs of a folder (absolute path); ignored files are skipped. */
+export async function loadSpecs(fs: FileSystem, specsDir: string): Promise<Pick<LoadedChain, "items" | "invalid">> {
+  const names = await listSpecFiles(fs, specsDir);
   const items: Item[] = [];
   const invalid: InvalidItem[] = [];
   for (const name of names) {
@@ -202,13 +248,15 @@ async function loadSpecs(fs: FileSystem, specsDir: string): Promise<Pick<LoadedC
   return { items, invalid };
 }
 
-/** Loads and validates `chain.json`, the specs and `state.json`. Missing files mean defaults; nothing is written. */
+/**
+ * Loads and validates `chain.json`, the specs and `state.json`. A missing `chain.json` means the project is not
+ * initialized; a missing specs folder or state means none yet. Nothing is written.
+ */
 export async function loadChain(fs: FileSystem, paths: ChainPaths): Promise<LoadResult> {
   const config = await loadConfig(fs, paths);
-  if (!config.ok) return { kind: "config_error", errors: config.errors };
+  if (config.kind !== "ok") return config;
 
-  const stateJson = parseJsonFile(await fs.readText(statePath(paths)), stateFileName(paths));
-  const state = stateJson.ok ? parseState(stateJson.value) : { ok: false as const, errors: [stateJson.error] };
+  const state = await loadState(fs, paths);
   if (!state.ok) return { kind: "state_error", errors: state.errors };
 
   const specs = await loadSpecs(fs, join(paths.root, config.config.specsDir));
@@ -273,6 +321,7 @@ function invalidSpecNotices(chain: LoadedChain): Notice[] {
 export async function prepareChain(fs: FileSystem, paths: ChainPaths): Promise<PrepareResult> {
   try {
     const loaded = await loadChain(fs, paths);
+    if (loaded.kind === "not_initialized") return notStarted(NOT_INITIALIZED_MESSAGE);
     if (loaded.kind === "config_error") {
       return notStarted(`invalid ${configFileName(paths)}: ${errorList(loaded.errors)}`);
     }

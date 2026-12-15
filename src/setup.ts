@@ -1,0 +1,631 @@
+import { join, posix } from "node:path";
+import { GENERATED_HEADER } from "./backlog.ts";
+import { EXECUTORS, THINKING_LEVELS, isRecord, type ChainConfig } from "./config.ts";
+import { WEEKDAYS, resolveGlobalConfig, serializeGlobalConfig, type GlobalConfig } from "./global-config.ts";
+import {
+  checkConfig,
+  configPath,
+  listSpecFiles,
+  loadSpecs,
+  loadState,
+  regenerateBacklog,
+  saveState,
+  stateFileName,
+  writeAtomic,
+  type ChainPaths,
+  type FileSystem,
+} from "./files.ts";
+import { isValidId, parseItem, splitFrontmatter } from "./item.ts";
+import { setItemState, type ChainState } from "./state.ts";
+
+/** A settings file being edited: plain JSON, as it will be written. */
+export type Draft = Readonly<Record<string, unknown>>;
+
+/** How an answer is read: free text, a number, a number or `none`, a comma-separated list of numbers, or a choice. */
+export type AnswerKind = "text" | "number" | "optional_number" | "number_list" | "choice";
+
+export interface Choice {
+  readonly label: string;
+  /** Undefined removes the field from the file. */
+  readonly value: unknown;
+}
+
+export interface QuestionContext {
+  /** The project's Pi folder name (`.pi`), for the path rules. */
+  readonly configDir: string;
+  /** Models offered for `review.model`, as `provider/id`. */
+  readonly models: readonly string[];
+  /** How the value already in place is labelled: `default` in the setup, `current` in /backlog-chain-config. */
+  readonly valueLabel: "default" | "current";
+}
+
+export interface Question {
+  /** Dotted path of the field in the file, such as `review.model`. */
+  readonly key: string;
+  readonly topic: string;
+  readonly text: string;
+  readonly kind: AnswerKind;
+  /** Shown for an unset optional field. */
+  readonly unsetLabel?: string;
+  /** Options of a `choice` question. */
+  readonly choices?: (context: QuestionContext) => readonly Choice[];
+  /** False when the question does not apply to the answers given so far: it is skipped. */
+  readonly applies?: (draft: Draft) => boolean;
+}
+
+export interface Questionnaire {
+  readonly questions: readonly Question[];
+  /** Errors of a whole draft. Every question starts from a valid draft, so the errors are about the answer just given. */
+  readonly validate: (draft: Draft, context: QuestionContext) => readonly string[];
+}
+
+export interface QuestionnaireState {
+  readonly draft: Draft;
+  /** Index of the question to ask; the number of questions once every one is answered. */
+  readonly position: number;
+  /** Why the last answer was refused; the same question is asked again. */
+  readonly error?: string;
+}
+
+/** What the extension shows for the current question, with `ctx.ui.input` or `ctx.ui.select`. */
+export type SetupPrompt =
+  | { readonly kind: "input"; readonly title: string }
+  | { readonly kind: "select"; readonly title: string; readonly options: readonly string[] };
+
+const getAt = (draft: Draft, key: string): unknown =>
+  key.split(".").reduce<unknown>((value, part) => (isRecord(value) ? value[part] : undefined), draft);
+
+/** Returns a new draft with the field at the dotted path set; `undefined` removes it. */
+function setAt(draft: Draft, key: string, value: unknown): Draft {
+  const [head = "", ...rest] = key.split(".");
+  if (rest.length > 0) {
+    const inner = isRecord(draft[head]) ? (draft[head] as Draft) : {};
+    return { ...draft, [head]: setAt(inner, rest.join("."), value) };
+  }
+  if (value !== undefined) return { ...draft, [head]: value };
+  const { [head]: _removed, ...others } = draft;
+  return others;
+}
+
+const SAME_AS_SESSION = "same as the session";
+const PATHS = "Paths and tests";
+const BATCHES = "Batches and limits";
+const EXECUTION = "Execution and agents";
+const REVIEW = "Final review";
+const RETRIES = "Watcher and retries";
+
+const notDirect = (draft: Draft) => getAt(draft, "executor") !== "direct";
+const plainChoices = (values: readonly string[]) => () => values.map((value) => ({ label: value, value }));
+
+/** One question per option of `.pi/chain.json`, grouped by topic. */
+export const CONFIG_QUESTIONS: readonly Question[] = [
+  { key: "backlog", topic: PATHS, text: "Generated backlog view (a project-relative file)", kind: "text" },
+  { key: "specsDir", topic: PATHS, text: "Folder of the item specs", kind: "text" },
+  { key: "analystStagingDir", topic: PATHS, text: "Folder of the analyst drafts not yet promoted to specs", kind: "text" },
+  { key: "logsDir", topic: PATHS, text: "Folder of the chain logs", kind: "text" },
+  { key: "testCommand", topic: PATHS, text: "Command that verifies an item", kind: "text" },
+  { key: "pointBudget", topic: BATCHES, text: "Maximum points per session (S = 1, M = 3, L = 8)", kind: "number" },
+  { key: "maxHoursPerChain", topic: BATCHES, text: "Hours after which the chain pauses", kind: "number" },
+  {
+    key: "maxCostPerChain",
+    topic: BATCHES,
+    text: "Cost in USD after which the chain pauses (none for no cap)",
+    kind: "optional_number",
+    unsetLabel: "none",
+  },
+  { key: "executor", topic: EXECUTION, text: "Execution backend", kind: "choice", choices: plainChoices(EXECUTORS) },
+  { key: "agents.analyst", topic: EXECUTION, text: "Agent for the analyst role", kind: "text", applies: notDirect },
+  { key: "agents.worker", topic: EXECUTION, text: "Agent for the worker role", kind: "text", applies: notDirect },
+  { key: "agents.reviewer", topic: EXECUTION, text: "Agent for the reviewer role", kind: "text", applies: notDirect },
+  {
+    key: "review.enabled",
+    topic: REVIEW,
+    text: "Final review of each item by the extension",
+    kind: "choice",
+    choices: () => [
+      { label: "on", value: true },
+      { label: "off", value: false },
+    ],
+    applies: notDirect,
+  },
+  {
+    key: "review.model",
+    topic: REVIEW,
+    text: "Model of the final reviewer",
+    kind: "choice",
+    unsetLabel: SAME_AS_SESSION,
+    choices: (context) => [
+      { label: SAME_AS_SESSION, value: undefined },
+      ...context.models.map((model) => ({ label: model, value: model })),
+    ],
+  },
+  {
+    key: "review.thinking",
+    topic: REVIEW,
+    text: "Thinking effort of the final reviewer",
+    kind: "choice",
+    unsetLabel: SAME_AS_SESSION,
+    choices: () => [
+      { label: SAME_AS_SESSION, value: undefined },
+      ...THINKING_LEVELS.map((level) => ({ label: level, value: level })),
+    ],
+  },
+  { key: "watcher.debounceSeconds", topic: RETRIES, text: "Seconds to wait after the last spec change", kind: "number" },
+  { key: "watcher.fallbackPollMinutes", topic: RETRIES, text: "Minutes between safety polls of the specs", kind: "number" },
+  { key: "watchdogMinutes", topic: RETRIES, text: "Minutes without progress after which a session is hung", kind: "number" },
+  { key: "retry.maxAttempts", topic: RETRIES, text: "Attempts before an item fails", kind: "number" },
+  {
+    key: "retry.backoffMinutes",
+    topic: RETRIES,
+    text: "Minutes to wait before each retry, comma-separated (the last one repeats)",
+    kind: "number_list",
+  },
+  {
+    key: "retry.quotaPollMinutes",
+    topic: RETRIES,
+    text: "Minutes between retries when a quota block gives no reset time",
+    kind: "number",
+  },
+];
+
+/** The project questions, validated with the same rules as `.pi/chain.json` (schema and path rules). */
+export const CONFIG_QUESTIONNAIRE: Questionnaire = {
+  questions: CONFIG_QUESTIONS,
+  validate: (draft, context) => {
+    const result = checkConfig(draft, context.configDir);
+    return result.ok ? [] : result.errors;
+  },
+};
+
+/** The specs folder question alone, asked again when the operator picks another folder. */
+export const SPECS_DIR_QUESTIONNAIRE: Questionnaire = {
+  ...CONFIG_QUESTIONNAIRE,
+  questions: CONFIG_QUESTIONS.filter((question) => question.key === "specsDir"),
+};
+
+/** The backlog question alone, asked again when the configured path holds a file the chain did not generate. */
+export const BACKLOG_QUESTIONNAIRE: Questionnaire = {
+  ...CONFIG_QUESTIONNAIRE,
+  questions: CONFIG_QUESTIONS.filter((question) => question.key === "backlog"),
+};
+
+const SKIP_RESET = "skip (no weekly reset)";
+const hasResetDay = (draft: Draft) => getAt(draft, "quotaWeeklyReset.day") !== undefined;
+const GLOBAL_TOPIC = "Global settings (all projects)";
+
+/** The global question: the weekly quota reset, which may be skipped. */
+export const GLOBAL_QUESTIONNAIRE: Questionnaire = {
+  questions: [
+    {
+      key: "quotaWeeklyReset.day",
+      topic: GLOBAL_TOPIC,
+      text: "Day of the week your account's quota resets",
+      kind: "choice",
+      unsetLabel: SKIP_RESET,
+      choices: () => [{ label: SKIP_RESET, value: undefined }, ...WEEKDAYS.map((day) => ({ label: day, value: day }))],
+    },
+    {
+      key: "quotaWeeklyReset.time",
+      topic: GLOBAL_TOPIC,
+      text: "Time of the reset (HH:MM, 24-hour)",
+      kind: "text",
+      applies: hasResetDay,
+    },
+    {
+      key: "quotaWeeklyReset.timezone",
+      topic: GLOBAL_TOPIC,
+      text: "Time zone of the reset",
+      kind: "text",
+      applies: hasResetDay,
+    },
+  ],
+  // Without a day the reset is skipped: the time and time zone left in the draft are not written.
+  validate: (draft) => {
+    if (!hasResetDay(draft)) return [];
+    const result = resolveGlobalConfig(draft);
+    return result.ok ? [] : result.errors;
+  },
+};
+
+/** Starting draft of the global question: no reset day, 09:00 in the operator's time zone. */
+export const globalDraft = (timezone: string): Draft => ({ quotaWeeklyReset: { time: "09:00", timezone } });
+
+/** The global settings from the answers: none when the reset was skipped. */
+export function globalConfigFromDraft(draft: Draft): GlobalConfig {
+  if (!hasResetDay(draft)) return {};
+  const result = resolveGlobalConfig(draft);
+  if (!result.ok) throw new Error(`invalid global settings: ${result.errors.join("; ")}`);
+  return result.config;
+}
+
+const nextApplicable = (questions: readonly Question[], from: number, draft: Draft): number => {
+  let position = from;
+  while (position < questions.length && !(questions[position]?.applies?.(draft) ?? true)) position++;
+  return position;
+};
+
+export const startQuestionnaire = (questionnaire: Questionnaire, draft: Draft): QuestionnaireState => ({
+  draft,
+  position: nextApplicable(questionnaire.questions, 0, draft),
+});
+
+export const isFinished = (questionnaire: Questionnaire, state: QuestionnaireState): boolean =>
+  state.position >= questionnaire.questions.length;
+
+/** The value of a field as shown to the operator. */
+export function formatValue(question: Question, value: unknown, context: QuestionContext): string {
+  if (value === undefined) return question.unsetLabel ?? "none";
+  const choice = question.choices?.(context).find((entry) => entry.value === value);
+  if (choice) return choice.label;
+  return Array.isArray(value) ? value.join(", ") : String(value);
+}
+
+/** Options of a choice question: the value in place first, so Enter keeps it, then the other choices. */
+function selectOptions(question: Question, current: unknown, context: QuestionContext): string[] {
+  const currentLabel = formatValue(question, current, context);
+  const others = (question.choices?.(context) ?? []).map((choice) => choice.label).filter((label) => label !== currentLabel);
+  return [`${currentLabel} (${context.valueLabel})`, ...others];
+}
+
+/** The prompt of the current question; undefined once every question is answered. */
+export function promptFor(
+  questionnaire: Questionnaire,
+  state: QuestionnaireState,
+  context: QuestionContext,
+): SetupPrompt | undefined {
+  const question = questionnaire.questions[state.position];
+  if (!question) return undefined;
+  const current = getAt(state.draft, question.key);
+  const error = state.error ? `\nInvalid answer: ${state.error}` : "";
+  const heading = `${question.topic} · ${question.key}\n${question.text}`;
+  if (question.kind === "choice") {
+    return { kind: "select", title: `${heading}${error}`, options: selectOptions(question, current, context) };
+  }
+  const shown = formatValue(question, current, context);
+  return { kind: "input", title: `${heading}\n${capitalize(context.valueLabel)}: ${shown} (press Enter to keep it)${error}` };
+}
+
+const capitalize = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+
+/** A numeric answer as a number; anything else stays text, so validation reports it. */
+const toNumber = (text: string): unknown => {
+  const number = Number(text);
+  return text !== "" && Number.isFinite(number) ? number : text;
+};
+
+type Parsed = { readonly keep: true } | { readonly keep: false; readonly value: unknown } | { readonly error: string };
+
+function parseAnswer(question: Question, answer: string, current: unknown, context: QuestionContext): Parsed {
+  if (question.kind === "choice") {
+    if (answer === selectOptions(question, current, context)[0]) return { keep: true };
+    const choice = question.choices?.(context).find((entry) => entry.label === answer);
+    return choice ? { keep: false, value: choice.value } : { error: "choose one of the options" };
+  }
+  const text = answer.trim();
+  if (text === "") return { keep: true };
+  switch (question.kind) {
+    case "text":
+      return { keep: false, value: text };
+    case "number":
+      return { keep: false, value: toNumber(text) };
+    case "optional_number":
+      return { keep: false, value: text.toLowerCase() === "none" ? undefined : toNumber(text) };
+    case "number_list":
+      return { keep: false, value: text.split(/[\s,]+/).filter((part) => part !== "").map(toNumber) };
+  }
+}
+
+/**
+ * Applies the operator's answer to the current question. A valid answer moves to the next question that applies;
+ * an invalid one keeps the question, with the error, and leaves the draft unchanged. An empty answer keeps the value.
+ */
+export function answerQuestion(
+  questionnaire: Questionnaire,
+  state: QuestionnaireState,
+  answer: string,
+  context: QuestionContext,
+): QuestionnaireState {
+  const question = questionnaire.questions[state.position];
+  if (!question) return state;
+  const parsed = parseAnswer(question, answer, getAt(state.draft, question.key), context);
+  if ("error" in parsed) return { draft: state.draft, position: state.position, error: parsed.error };
+  const draft = parsed.keep ? state.draft : setAt(state.draft, question.key, parsed.value);
+  const errors = questionnaire.validate(draft, context);
+  if (errors.length > 0) return { draft: state.draft, position: state.position, error: errors.join("; ") };
+  return { draft, position: nextApplicable(questionnaire.questions, state.position + 1, draft) };
+}
+
+/** `.pi/chain.json` with every field explicit, in a fixed order. Optional fields that are unset are left out. */
+export function serializeConfig(config: ChainConfig): string {
+  const { review } = config;
+  const value = {
+    backlog: config.backlog,
+    specsDir: config.specsDir,
+    analystStagingDir: config.analystStagingDir,
+    testCommand: config.testCommand,
+    logsDir: config.logsDir,
+    pointBudget: config.pointBudget,
+    maxHoursPerChain: config.maxHoursPerChain,
+    ...(config.maxCostPerChain === undefined ? {} : { maxCostPerChain: config.maxCostPerChain }),
+    executor: config.executor,
+    agents: { analyst: config.agents.analyst, worker: config.agents.worker, reviewer: config.agents.reviewer },
+    review: {
+      enabled: review.enabled,
+      ...(review.model === undefined ? {} : { model: review.model }),
+      ...(review.thinking === undefined ? {} : { thinking: review.thinking }),
+    },
+    watcher: { debounceSeconds: config.watcher.debounceSeconds, fallbackPollMinutes: config.watcher.fallbackPollMinutes },
+    watchdogMinutes: config.watchdogMinutes,
+    retry: {
+      maxAttempts: config.retry.maxAttempts,
+      backoffMinutes: [...config.retry.backoffMinutes],
+      quotaPollMinutes: config.retry.quotaPollMinutes,
+    },
+  };
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/** The draft the questions start from: the given config as it would be written. */
+export const configDraft = (config: ChainConfig): Draft => JSON.parse(serializeConfig(config)) as Draft;
+
+/** The config of a finished draft. Throws when the draft is invalid, which the questions never let happen. */
+export function configFromDraft(draft: Draft, configDir: string): ChainConfig {
+  const result = checkConfig(draft, configDir);
+  if (!result.ok) throw new Error(`invalid settings: ${result.errors.join("; ")}`);
+  return result.config;
+}
+
+/** One line per option, for the summary shown before writing. */
+export function configSummary(config: ChainConfig, context: QuestionContext): string[] {
+  const draft = configDraft(config);
+  return CONFIG_QUESTIONS.map((question) => `${question.key}: ${formatValue(question, getAt(draft, question.key), context)}`);
+}
+
+/** What the existing spec files of `specsDir` contain, by id (the file name without `.md`); ignored files excluded. */
+export interface SpecsFolderSummary {
+  /** Valid specs with a backlog-chain frontmatter. */
+  readonly withMetadata: readonly string[];
+  /** Valid specs without frontmatter: they would be ready work items with the defaults. */
+  readonly withoutMetadata: readonly string[];
+  readonly invalid: readonly string[];
+}
+
+/** Sorts spec files (name and text) into the three groups of the summary. */
+export function summarizeSpecsFolder(files: readonly { readonly name: string; readonly text: string }[]): SpecsFolderSummary {
+  const withMetadata: string[] = [];
+  const withoutMetadata: string[] = [];
+  const invalid: string[] = [];
+  for (const { name, text } of files) {
+    const id = name.slice(0, -".md".length);
+    if (!parseItem(id, text).ok) invalid.push(id);
+    else if (Object.keys(splitFrontmatter(text).data as object).length > 0) withMetadata.push(id);
+    else withoutMetadata.push(id);
+  }
+  return { withMetadata, withoutMetadata, invalid };
+}
+
+export const specCount = (summary: SpecsFolderSummary): number =>
+  summary.withMetadata.length + summary.withoutMetadata.length + summary.invalid.length;
+
+/** Reads the spec files of `specsDir` (project-relative) and summarizes them. Nothing is written. */
+export async function readSpecsFolder(fs: FileSystem, paths: ChainPaths, specsDir: string): Promise<SpecsFolderSummary> {
+  const folder = join(paths.root, specsDir);
+  const files: { name: string; text: string }[] = [];
+  for (const name of await listSpecFiles(fs, folder)) {
+    const text = await fs.readText(join(folder, name));
+    if (text !== null) files.push({ name, text });
+  }
+  return summarizeSpecsFolder(files);
+}
+
+export type SpecsFolderChoice = "another_folder" | "mark_done" | "as_is" | "cancel";
+
+const FILES_NOT_MODIFIED = "Your files are not modified.";
+
+/** The choices offered when `specsDir` already holds specs; each states what happens to the files. */
+export const SPECS_FOLDER_CHOICES: readonly { readonly choice: SpecsFolderChoice; readonly label: string }[] = [
+  { choice: "another_folder", label: `Use another folder for the backlog. ${FILES_NOT_MODIFIED}` },
+  {
+    choice: "mark_done",
+    label: `Use this folder and mark the existing files as done, so only new specs are worked on. ${FILES_NOT_MODIFIED}`,
+  },
+  { choice: "as_is", label: `Use this folder as is: every file is work to do. ${FILES_NOT_MODIFIED}` },
+  { choice: "cancel", label: "Cancel the setup: nothing is written." },
+];
+
+/** The title of the existing specs folder choice: what the folder holds. */
+export function specsFolderTitle(specsDir: string, summary: SpecsFolderSummary): string {
+  return [
+    `${specsDir} already contains ${specCount(summary)} spec file(s):`,
+    `- ${summary.withMetadata.length} with backlog-chain metadata;`,
+    `- ${summary.withoutMetadata.length} without metadata: they would all be treated as ready work items, including work already done;`,
+    `- ${summary.invalid.length} invalid.`,
+  ].join("\n");
+}
+
+/** The warning about specs outside `specsDir`. */
+export const specsElsewhereNotice = (specsDir: string): string =>
+  `Only the files in ${specsDir} are read as work items. Existing specs elsewhere in the project are neither used nor converted.`;
+
+/** The ids recorded as done by "mark the existing files as done": every spec file whose name is a valid id. */
+export const existingSpecIds = (summary: SpecsFolderSummary): string[] =>
+  [...summary.withMetadata, ...summary.withoutMetadata, ...summary.invalid].filter(isValidId).sort();
+
+export const EXISTING_AT_SETUP = "existing at setup";
+
+/** Records the items as `done` with the reason "existing at setup". Items that already have a state keep it. */
+export function markExistingDone(state: ChainState, ids: readonly string[], now: string): ChainState {
+  return ids
+    .filter((id) => state.items[id] === undefined)
+    .reduce(
+      (next, id) => setItemState(next, id, { status: "done", reason: EXISTING_AT_SETUP, attempts: 0, updatedAt: now }),
+      state,
+    );
+}
+
+/** True when the backlog file exists (null when missing) and was not generated by the chain: the setup must not overwrite it. */
+export const isForeignBacklog = (text: string | null): boolean => text !== null && !text.includes(GENERATED_HEADER);
+
+export type BacklogFileChoice = "another_path" | "cancel";
+
+/** The choices offered when the backlog path holds a file the chain did not generate. */
+export const BACKLOG_FILE_CHOICES: readonly { readonly choice: BacklogFileChoice; readonly label: string }[] = [
+  { choice: "another_path", label: "Choose another path for the generated backlog. Your file is not modified." },
+  { choice: "cancel", label: "Cancel the setup: nothing is written." },
+];
+
+/** Why a backlog path cannot be used: the file there was not generated by the chain. */
+export const foreignBacklogMessage = (backlog: string): string =>
+  `${backlog} already exists and was not generated by backlog-chain: the setup does not overwrite it`;
+
+/** The `.gitignore` line for the chain's local files (state, logs, drafts, lock). */
+export const gitignoreEntry = (configDir: string): string => `${posix.join(configDir, "chain")}/`;
+
+/** True when `.gitignore` (null when missing) already ignores the chain's local folder with a line of its own. */
+export function hasGitignoreEntry(text: string | null, configDir: string): boolean {
+  const entry = gitignoreEntry(configDir);
+  const accepted = new Set([entry, entry.slice(0, -1), `/${entry}`, `/${entry.slice(0, -1)}`]);
+  return (text ?? "").split(/\r?\n/).some((line) => accepted.has(line.trim()));
+}
+
+/** `.gitignore` with the chain entry appended; the existing lines are kept as they are. */
+export function withGitignoreEntry(text: string | null, configDir: string): string {
+  const current = text ?? "";
+  const separator = current === "" || current.endsWith("\n") ? "" : "\n";
+  return `${current}${separator}${gitignoreEntry(configDir)}\n`;
+}
+
+/** The guide written to `<specsDir>/README.md`. */
+export const SPECS_GUIDE = `# Specs
+
+Each \`.md\` file in this folder is one work item for backlog-chain. The file name is the item id: \`AUTH-012.md\`
+is item \`AUTH-012\`. Ids use letters, digits, \`.\`, \`_\` and \`-\`, and start with a letter or a digit.
+
+This file (\`README.md\`) and every file whose name starts with \`_\` (such as \`_template.md\`) are not items: copy
+\`_template.md\` to start a new spec.
+
+## Metadata
+
+A spec may start with a YAML frontmatter. Every field is optional; missing fields take the defaults shown.
+
+\`\`\`yaml
+size: M             # S | M | L (default M)
+area: general       # module or code area; items in the same area can share a session (default general)
+mode: pipeline      # direct | pipeline | heavy (default pipeline)
+priority: 3         # 1 is the most urgent (default 3)
+deps: []            # ids of the items that must be done first (default none)
+manual_check: false # true when the operator must check the result by hand (default false)
+\`\`\`
+
+An \`id\` field is allowed, but it must match the file name. A file without frontmatter is a valid item with all
+the defaults. An invalid field, an unknown field or malformed YAML makes the spec invalid: it is never worked on
+until fixed, and the items depending on it wait.
+
+## Body
+
+After the frontmatter, describe the item in Markdown: the goal, the scope and the acceptance criteria. The whole
+file is given to the session that implements the item.
+
+The chain never edits these files: it records progress in \`.pi/chain/state.json\` and shows it in the generated
+backlog.
+`;
+
+/** The spec template written to `<specsDir>/_template.md`; a valid item once copied to `<ID>.md`. */
+export const SPEC_TEMPLATE = `---
+size: M
+area: general
+mode: pipeline
+priority: 3
+deps: []
+manual_check: false
+---
+
+# <ID>: <title>
+
+## Goal
+
+What the item achieves, in one or two sentences.
+
+## Scope
+
+- What to change.
+
+## Out of scope
+
+- What not to change.
+
+## Acceptance criteria
+
+- How to tell the item is done.
+`;
+
+/** Everything the setup writes, decided by the operator's answers. */
+export interface SetupPlan {
+  readonly config: ChainConfig;
+  /** Spec ids recorded as done with the reason "existing at setup". */
+  readonly markDone: readonly string[];
+  /** Written to the global file when set (it was missing). */
+  readonly globalConfig?: GlobalConfig;
+  readonly addGitignoreEntry: boolean;
+}
+
+/** Lines of the summary shown before the setup writes anything. */
+export function setupSummary(plan: SetupPlan, paths: ChainPaths, context: QuestionContext, globalFile: string): string[] {
+  const { config } = plan;
+  const reset = plan.globalConfig?.quotaWeeklyReset;
+  return [
+    `${posix.join(paths.configDir, "chain.json")}:`,
+    ...configSummary(config, context).map((line) => `  ${line}`),
+    `${config.specsDir}/README.md (guide) and ${config.specsDir}/_template.md (template), unless they already exist`,
+    `${config.backlog}, generated from the specs`,
+    ...(plan.markDone.length > 0
+      ? [`${plan.markDone.length} existing spec(s) recorded as done in ${posix.join(paths.configDir, "chain", "state.json")}`]
+      : []),
+    ...(plan.addGitignoreEntry ? [`.gitignore: add ${gitignoreEntry(paths.configDir)}`] : []),
+    ...(plan.globalConfig
+      ? [`${globalFile}: weekly quota reset ${reset ? `${reset.day} ${reset.time} ${reset.timezone}` : "none"}`]
+      : []),
+  ];
+}
+
+export type SetupResult = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] };
+
+/**
+ * Writes the setup. `.pi/chain.json` is written last, so a crash before it leaves the project not initialized.
+ * A `state.json` that cannot be read, or a backlog path holding a file the chain did not generate, stops the setup
+ * before anything is written. The guide and the template never overwrite existing files; `.gitignore` only gets the chain line appended. `globalFile` is the global settings path.
+ */
+export async function applySetup(
+  fs: FileSystem,
+  paths: ChainPaths,
+  plan: SetupPlan,
+  globalFile: string,
+  now: string,
+): Promise<SetupResult> {
+  const state = await loadState(fs, paths);
+  if (!state.ok) return { ok: false, errors: state.errors.map((error) => `invalid ${stateFileName(paths)}: ${error}`) };
+  if (isForeignBacklog(await fs.readText(join(paths.root, plan.config.backlog)))) {
+    return { ok: false, errors: [foreignBacklogMessage(plan.config.backlog)] };
+  }
+
+  const specsDir = join(paths.root, plan.config.specsDir);
+  await fs.mkdir(specsDir);
+  await fs.createExclusive(join(specsDir, "README.md"), SPECS_GUIDE);
+  await fs.createExclusive(join(specsDir, "_template.md"), SPEC_TEMPLATE);
+
+  const nextState = markExistingDone(state.state, plan.markDone, now);
+  if (nextState !== state.state) await saveState(fs, paths, nextState);
+  if (plan.globalConfig) await writeAtomic(fs, globalFile, serializeGlobalConfig(plan.globalConfig));
+
+  const specs = await loadSpecs(fs, specsDir);
+  await regenerateBacklog(fs, paths, { config: plan.config, ...specs, state: nextState });
+
+  if (plan.addGitignoreEntry) {
+    const gitignorePath = join(paths.root, ".gitignore");
+    const text = await fs.readText(gitignorePath);
+    if (!hasGitignoreEntry(text, paths.configDir)) await writeAtomic(fs, gitignorePath, withGitignoreEntry(text, paths.configDir));
+  }
+
+  await writeAtomic(fs, configPath(paths), serializeConfig(plan.config));
+  return { ok: true };
+}

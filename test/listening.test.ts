@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   createWakeScheduler,
-  isIgnoredSpecFile,
   isSpecChange,
   statusFor,
   transition,
@@ -80,20 +79,6 @@ describe("statusFor", () => {
 
   it("is grey when stopped", () => {
     expect(statusFor("paused")).toEqual({ text: "backlog chain paused", color: "dim" });
-  });
-});
-
-describe("isIgnoredSpecFile", () => {
-  it("ignores README.md and every file starting with an underscore", () => {
-    expect(isIgnoredSpecFile("README.md")).toBe(true);
-    expect(isIgnoredSpecFile("_template.md")).toBe(true);
-    expect(isIgnoredSpecFile("_")).toBe(true);
-  });
-
-  it("keeps the other files", () => {
-    expect(isIgnoredSpecFile("A-01.md")).toBe(false);
-    expect(isIgnoredSpecFile("readme.md")).toBe(false);
-    expect(isIgnoredSpecFile("A_01.md")).toBe(false);
   });
 });
 

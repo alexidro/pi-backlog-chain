@@ -1,3 +1,5 @@
+import { isSpecFileName } from "./files.ts";
+
 /** State of the chain's cycle (listening mode). Frozen is added with the freeze and thaw commands. */
 export type ListeningState = "listening" | "selecting" | "running" | "closing" | "paused";
 
@@ -61,18 +63,13 @@ export function statusFor(state: ListeningState): StatusLine {
   }
 }
 
-/** True for the files of the specs folder that are not items: `README.md` and every `_*` file (see the spec). */
-export function isIgnoredSpecFile(name: string): boolean {
-  return name === "README.md" || name.startsWith("_");
-}
-
 /**
- * True when a change reported by the folder watcher can change the backlog: any `.md` file that is not ignored. A
+ * True when a change reported by the folder watcher can change the backlog: a spec file (`isSpecFileName`). A
  * change without a file name (some platforms do not give it) counts, since it may be anything.
  */
 export function isSpecChange(filename: string | null): boolean {
   if (filename === null) return true;
-  return filename.endsWith(".md") && !isIgnoredSpecFile(filename);
+  return isSpecFileName(filename);
 }
 
 /** The timer functions the scheduler uses, so tests pass a fake clock. */

@@ -4,15 +4,22 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CONFIG_DIR_NAME,
+  getAgentDir,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { DEFAULT_CONFIG } from "../../src/config.ts";
 import { batchMode, resolveExecutor } from "../../src/executor.ts";
 import {
+  NOT_INITIALIZED_MESSAGE,
+  configFileName,
+  configPath,
   hasErrorCode,
+  isInitialized,
   loadChain,
+  loadConfig,
   lockPath,
   nodeFileSystem,
   prepareChain,
@@ -67,6 +74,39 @@ import {
   type ReportVerification,
 } from "../../src/report.ts";
 import { selectBatch } from "../../src/selection.ts";
+import {
+  BACKLOG_FILE_CHOICES,
+  BACKLOG_QUESTIONNAIRE,
+  CONFIG_QUESTIONNAIRE,
+  GLOBAL_QUESTIONNAIRE,
+  SPECS_DIR_QUESTIONNAIRE,
+  SPECS_FOLDER_CHOICES,
+  answerQuestion,
+  applySetup,
+  configDraft,
+  configFromDraft,
+  configSummary,
+  existingSpecIds,
+  foreignBacklogMessage,
+  gitignoreEntry,
+  globalConfigFromDraft,
+  globalDraft,
+  hasGitignoreEntry,
+  isForeignBacklog,
+  promptFor,
+  readSpecsFolder,
+  serializeConfig,
+  setupSummary,
+  specCount,
+  specsElsewhereNotice,
+  specsFolderTitle,
+  startQuestionnaire,
+  type Draft,
+  type QuestionContext,
+  type Questionnaire,
+  type SetupPlan,
+} from "../../src/setup.ts";
+import type { GlobalConfig } from "../../src/global-config.ts";
 import type { ChainState } from "../../src/state.ts";
 import { computeStatuses } from "../../src/status.ts";
 import {
@@ -88,6 +128,10 @@ import {
 const TEMPLATES_DIR = fileURLToPath(new URL("../../templates/", import.meta.url));
 const START_COMMAND = "/backlog-chain-start";
 const NEXT_COMMAND = "/backlog-chain-next";
+const SETUP_COMMAND = "/backlog-chain-setup";
+const CONFIG_COMMAND = "/backlog-chain-config";
+const RUN_SETUP = "Run setup now";
+const CANCEL = "Cancel";
 const CHAIN_TITLE = "π Chain";
 const STATUS_KEY = "backlog-chain";
 const NEEDS_OPERATOR = new Set(["built_awaiting_check", "blocked_decision", "failed", "invalid"]);
@@ -123,6 +167,7 @@ const ChainReportParams = Type.Object({
 /** Loads the chain for a handler; problems become an Error with the reason. */
 async function loadOrThrow(paths: ChainPaths): Promise<LoadedChain> {
   const loaded = await loadChain(files, paths);
+  if (loaded.kind === "not_initialized") throw new Error(NOT_INITIALIZED_MESSAGE);
   if (loaded.kind !== "ok") throw new Error(`chain files are invalid: ${loaded.errors.join("; ")}`);
   return loaded.chain;
 }
@@ -257,6 +302,209 @@ async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
 /** Gives the chain lock back when this process holds it; a failure is harmless (the lock dies with the process). */
 async function releaseChainLock(paths: ChainPaths) {
   await releaseLock(files, lockPath(paths), process.pid).catch(() => false);
+}
+
+/** The global settings file, shared by every project. */
+const globalConfigFile = () => join(getAgentDir(), "chain.json");
+
+/** Models offered for the final reviewer, as `provider/id`: the session's scoped models, or every available one. */
+function availableModels(ctx: ExtensionContext): string[] {
+  const models = ctx.scopedModels.length > 0 ? ctx.scopedModels.map((scoped) => scoped.model) : ctx.modelRegistry.getAvailable();
+  return [...new Set(models.map((model) => `${model.provider}/${model.id}`))];
+}
+
+const questionContext = (ctx: ExtensionContext, valueLabel: QuestionContext["valueLabel"]): QuestionContext => ({
+  configDir: CONFIG_DIR_NAME,
+  models: availableModels(ctx),
+  valueLabel,
+});
+
+/** Asks the questions in order; returns the finished draft, or undefined when the operator cancels (Escape). */
+async function askQuestions(
+  ctx: ExtensionCommandContext,
+  questionnaire: Questionnaire,
+  draft: Draft,
+  context: QuestionContext,
+): Promise<Draft | undefined> {
+  let state = startQuestionnaire(questionnaire, draft);
+  for (let prompt = promptFor(questionnaire, state, context); prompt; prompt = promptFor(questionnaire, state, context)) {
+    const answer =
+      prompt.kind === "select" ? await ctx.ui.select(prompt.title, [...prompt.options]) : await ctx.ui.input(prompt.title);
+    if (answer === undefined) return undefined;
+    state = answerQuestion(questionnaire, state, answer, context);
+  }
+  return state.draft;
+}
+
+const setupCancelled = (ctx: ExtensionContext) => {
+  report(ctx, { level: "info", message: "Setup cancelled: nothing written, the project is not initialized" });
+  return false;
+};
+
+/**
+ * The guided setup, in the operator's session: questions, existing specs check, summary and confirmation, then the
+ * writes. Returns true when the project is initialized at the end. Needs a UI; runs no new session.
+ */
+async function runSetup(ctx: ExtensionCommandContext): Promise<boolean> {
+  try {
+    const paths = chainPaths(ctx);
+    if (await isInitialized(files, paths)) {
+      report(ctx, { level: "info", message: `This project is already initialized: run ${CONFIG_COMMAND} to change its settings` });
+      return true;
+    }
+    const useDefaults = "Use defaults";
+    const stepByStep = "Configure step by step";
+    const shortcut = await ctx.ui.select("Set up backlog-chain in this project", [useDefaults, stepByStep, CANCEL]);
+    if (shortcut !== useDefaults && shortcut !== stepByStep) return setupCancelled(ctx);
+
+    const context = questionContext(ctx, "default");
+    let draft = configDraft(DEFAULT_CONFIG);
+    if (shortcut === stepByStep) {
+      const answered = await askQuestions(ctx, CONFIG_QUESTIONNAIRE, draft, context);
+      if (!answered) return setupCancelled(ctx);
+      draft = answered;
+    }
+
+    const globalFile = globalConfigFile();
+    let globalConfig: GlobalConfig | undefined;
+    if ((await files.readText(globalFile)) === null) {
+      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const answered = await askQuestions(ctx, GLOBAL_QUESTIONNAIRE, globalDraft(timezone), context);
+      if (!answered) return setupCancelled(ctx);
+      globalConfig = globalConfigFromDraft(answered);
+    }
+
+    let markDone: string[] = [];
+    for (;;) {
+      const { specsDir } = configFromDraft(draft, CONFIG_DIR_NAME);
+      const summary = await readSpecsFolder(files, paths, specsDir);
+      if (specCount(summary) === 0) break;
+      const label = await ctx.ui.select(
+        specsFolderTitle(specsDir, summary),
+        SPECS_FOLDER_CHOICES.map((entry) => entry.label),
+      );
+      const choice = SPECS_FOLDER_CHOICES.find((entry) => entry.label === label)?.choice ?? "cancel";
+      if (choice === "cancel") return setupCancelled(ctx);
+      if (choice === "mark_done") markDone = existingSpecIds(summary);
+      if (choice !== "another_folder") break;
+      const answered = await askQuestions(ctx, SPECS_DIR_QUESTIONNAIRE, draft, context);
+      if (!answered) return setupCancelled(ctx);
+      draft = answered;
+    }
+
+    for (;;) {
+      const { backlog } = configFromDraft(draft, CONFIG_DIR_NAME);
+      if (!isForeignBacklog(await files.readText(join(paths.root, backlog)))) break;
+      const label = await ctx.ui.select(
+        `${foreignBacklogMessage(backlog)}.`,
+        BACKLOG_FILE_CHOICES.map((entry) => entry.label),
+      );
+      const choice = BACKLOG_FILE_CHOICES.find((entry) => entry.label === label)?.choice ?? "cancel";
+      if (choice === "cancel") return setupCancelled(ctx);
+      const answered = await askQuestions(ctx, BACKLOG_QUESTIONNAIRE, draft, context);
+      if (!answered) return setupCancelled(ctx);
+      draft = answered;
+    }
+
+    const config = configFromDraft(draft, CONFIG_DIR_NAME);
+    const proceed = "Continue";
+    if ((await ctx.ui.select(specsElsewhereNotice(config.specsDir), [proceed, CANCEL])) !== proceed) {
+      return setupCancelled(ctx);
+    }
+
+    let addGitignoreEntry = false;
+    if (!hasGitignoreEntry(await files.readText(join(ctx.cwd, ".gitignore")), CONFIG_DIR_NAME)) {
+      const entry = gitignoreEntry(CONFIG_DIR_NAME);
+      const add = `Add ${entry} to .gitignore`;
+      const leave = "Leave .gitignore as it is";
+      const answer = await ctx.ui.select(
+        `${entry} holds local files (state, logs, drafts and lock). Add it to .gitignore?`,
+        [add, leave, CANCEL],
+      );
+      if (answer !== add && answer !== leave) return setupCancelled(ctx);
+      addGitignoreEntry = answer === add;
+    }
+
+    const plan: SetupPlan = { config, markDone, addGitignoreEntry, ...(globalConfig ? { globalConfig } : {}) };
+    const summary = setupSummary(plan, paths, context, globalFile).join("\n");
+    if (!(await ctx.ui.confirm("Write the backlog-chain setup?", summary))) return setupCancelled(ctx);
+
+    const result = await applySetup(files, paths, plan, globalFile, now());
+    if (!result.ok) {
+      report(ctx, {
+        level: "error",
+        message: `Setup stopped, nothing written: ${result.errors.join("; ")}`,
+      });
+      return false;
+    }
+    // The chain needs a clean working tree: a changed .gitignore must be committed before the first batch.
+    const gitignoreNote = addGitignoreEntry ? "; .gitignore changed: commit it before the chain runs a batch" : "";
+    report(ctx, {
+      level: "info",
+      message: `backlog-chain is set up: settings in ${configFileName(paths)}, specs in ${config.specsDir}${gitignoreNote}`,
+    });
+    return true;
+  } catch (error) {
+    report(ctx, { level: "error", message: `Setup failed: ${errorText(error)}` });
+    return false;
+  }
+}
+
+/** Offers the setup in a project that is not initialized; true when the operator ran it to the end. */
+async function offerSetup(ctx: ExtensionCommandContext): Promise<boolean> {
+  const choice = await ctx.ui.select("This project is not initialized for backlog-chain.", [RUN_SETUP, CANCEL]);
+  return choice === RUN_SETUP ? runSetup(ctx) : false;
+}
+
+/**
+ * First check of every command except the setup: true when the project is initialized, possibly by a setup the
+ * operator runs now from the dialog. Without a UI it only reports that the setup is needed.
+ */
+async function requireInitialized(ctx: ExtensionCommandContext): Promise<boolean> {
+  try {
+    if (await isInitialized(files, chainPaths(ctx))) return true;
+  } catch (error) {
+    report(ctx, { level: "error", message: `Cannot read ${configFileName(chainPaths(ctx))}: ${errorText(error)}` });
+    return false;
+  }
+  if (!ctx.hasUI) {
+    report(ctx, { level: "warning", message: NOT_INITIALIZED_MESSAGE });
+    return false;
+  }
+  return offerSetup(ctx);
+}
+
+/**
+ * `/backlog-chain-config`: the setup questions from the current values, then an atomic rewrite of `chain.json`. A
+ * project that is not initialized is offered the setup instead. Needs a UI.
+ */
+async function runConfig(ctx: ExtensionCommandContext): Promise<void> {
+  const paths = chainPaths(ctx);
+  try {
+    const loaded = await loadConfig(files, paths);
+    if (loaded.kind === "not_initialized") {
+      await offerSetup(ctx);
+      return;
+    }
+    if (loaded.kind === "config_error") {
+      report(ctx, {
+        level: "error",
+        message: `Settings not changed: invalid ${configFileName(paths)} (fix it by hand): ${loaded.errors.join("; ")}`,
+      });
+      return;
+    }
+    const unchanged = () => report(ctx, { level: "info", message: `Settings not changed: ${configFileName(paths)} left as it is` });
+    const context = questionContext(ctx, "current");
+    const draft = await askQuestions(ctx, CONFIG_QUESTIONNAIRE, configDraft(loaded.config), context);
+    if (!draft) return unchanged();
+    const config = configFromDraft(draft, CONFIG_DIR_NAME);
+    const summary = configSummary(config, context).join("\n");
+    if (!(await ctx.ui.confirm(`Save these settings to ${configFileName(paths)}?`, summary))) return unchanged();
+    await writeAtomic(files, configPath(paths), serializeConfig(config));
+    report(ctx, { level: "info", message: `Settings saved to ${configFileName(paths)}` });
+  } catch (error) {
+    report(ctx, { level: "error", message: `Settings not changed: ${errorText(error)}` });
+  }
 }
 
 /** A `chain_report` call aborted during verification: nothing is recorded and the chain is not stopped. */
@@ -752,6 +1000,8 @@ export default function (pi: ExtensionAPI) {
       report(ctx, { level: "warning", message: `${command} ignored: a run is still going in this session; ${after}` });
       return;
     }
+    // A setup run from the dialog happens here, in this session: the command goes on with the same, still fresh, ctx.
+    if (!(await requireInitialized(ctx))) return;
     stopReason = undefined;
     cycleRunning = true;
     try {
@@ -769,6 +1019,39 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("backlog-chain-next", {
     description: `Internal: opens the next batch session, dispatched by the chain after each batch; typed by hand it works like ${START_COMMAND}`,
     handler: chainCommand(NEXT_COMMAND),
+  });
+
+  pi.registerCommand("backlog-chain-setup", {
+    description: "Initialize backlog-chain in this project with guided questions",
+    handler: async (_args, ctx) => {
+      if (!ctx.isProjectTrusted()) {
+        report(ctx, { level: "warning", message: "Setup not run: the project is not trusted, nothing written" });
+        return;
+      }
+      if (!ctx.hasUI) {
+        report(ctx, { level: "warning", message: `${SETUP_COMMAND} needs the interactive TUI: nothing written` });
+        return;
+      }
+      await runSetup(ctx);
+    },
+  });
+
+  pi.registerCommand("backlog-chain-config", {
+    description: "Change the backlog-chain settings of this project",
+    handler: async (_args, ctx) => {
+      if (!ctx.isProjectTrusted()) {
+        report(ctx, { level: "warning", message: "Settings not changed: the project is not trusted, nothing read or written" });
+        return;
+      }
+      if (!ctx.hasUI) {
+        // The setup check comes first, as for every command; the questions need the TUI.
+        const initialized = await isInitialized(files, chainPaths(ctx)).catch(() => true);
+        const message = initialized ? `${CONFIG_COMMAND} needs the interactive TUI: nothing written` : NOT_INITIALIZED_MESSAGE;
+        report(ctx, { level: "warning", message });
+        return;
+      }
+      await runConfig(ctx);
+    },
   });
 
   pi.on("session_start", async (event, ctx) => {
