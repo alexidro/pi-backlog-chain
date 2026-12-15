@@ -7,7 +7,12 @@ export interface BatchMarker {
   readonly items: readonly string[];
 }
 
-export type SessionMarker = BatchMarker;
+/** Marker of a listening session: opened when the chain starts with no ready items, to wait for changes in the specs. */
+export interface ListeningMarker {
+  readonly kind: "listening";
+}
+
+export type SessionMarker = BatchMarker | ListeningMarker;
 
 /** The fields of a Pi session entry that the marker lookup reads. */
 export interface MarkerEntry {
@@ -20,12 +25,17 @@ export function batchMarker(items: readonly string[]): BatchMarker {
   return { kind: "batch", items: [...items] };
 }
 
+export function listeningMarker(): ListeningMarker {
+  return { kind: "listening" };
+}
+
 const isItemList = (value: unknown): value is readonly string[] =>
   Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && id.length > 0);
 
 function parseMarker(data: unknown): SessionMarker | undefined {
   if (typeof data !== "object" || data === null) return undefined;
   const { kind, items } = data as { kind?: unknown; items?: unknown };
+  if (kind === "listening") return listeningMarker();
   return kind === "batch" && isItemList(items) ? batchMarker(items) : undefined;
 }
 

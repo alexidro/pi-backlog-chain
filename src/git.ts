@@ -17,15 +17,17 @@ export type GitCommand = readonly string[];
 /**
  * Project paths owned by the chain itself: its config `<configDir>/chain.json`, `<configDir>/chain/` (state,
  * verification files and the default logs and staging folders), the generated backlog, and the logs and staging
- * folders when configured elsewhere. They are never committed, saved on a failed branch or cleaned.
+ * folders when configured elsewhere, plus the specs folder: the specs are an input the operator writes, so a new or
+ * edited spec neither blocks a batch nor ends up in a commit or on a failed branch. They are never committed,
+ * saved on a failed branch or cleaned.
  */
 export function chainOwnedPaths(
-  config: Pick<ChainConfig, "backlog" | "logsDir" | "analystStagingDir">,
+  config: Pick<ChainConfig, "backlog" | "logsDir" | "analystStagingDir" | "specsDir">,
   configDir: string,
 ): string[] {
   const chainDir = posix.join(configDir, "chain");
   const insideChainDir = (path: string) => path === chainDir || path.startsWith(`${chainDir}/`);
-  const configured = [config.backlog, config.logsDir, config.analystStagingDir]
+  const configured = [config.backlog, config.logsDir, config.analystStagingDir, config.specsDir]
     .map((path) => posix.normalize(path).replace(/\/+$/, ""))
     .filter((path) => !insideChainDir(path));
   return [...new Set([posix.join(configDir, "chain.json"), chainDir, ...configured])];

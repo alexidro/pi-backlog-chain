@@ -38,14 +38,25 @@ const dirtyRepo =
   };
 
 describe("chainOwnedPaths", () => {
-  it("excludes the chain config, the chain folder and the backlog with the default config", () => {
-    expect(chainOwnedPaths(DEFAULT_CONFIG, ".pi")).toEqual([".pi/chain.json", ".pi/chain", "backlog.md"]);
+  it("excludes the chain config, the chain folder, the backlog and the specs folder with the default config", () => {
+    expect(chainOwnedPaths(DEFAULT_CONFIG, ".pi")).toEqual([".pi/chain.json", ".pi/chain", "backlog.md", "docs/specs"]);
   });
 
   it("adds logs and staging folders configured outside the chain folder, without duplicates", () => {
     const config = { ...DEFAULT_CONFIG, backlog: "docs/backlog.md", logsDir: "logs/", analystStagingDir: "logs" };
 
-    expect(chainOwnedPaths(config, ".pi")).toEqual([".pi/chain.json", ".pi/chain", "docs/backlog.md", "logs"]);
+    expect(chainOwnedPaths(config, ".pi")).toEqual([
+      ".pi/chain.json",
+      ".pi/chain",
+      "docs/backlog.md",
+      "logs",
+      "docs/specs",
+    ]);
+  });
+
+  it("normalizes a specs folder with a trailing slash and skips one inside the chain folder", () => {
+    expect(chainOwnedPaths({ ...DEFAULT_CONFIG, specsDir: "specs/" }, ".pi")).toContain("specs");
+    expect(chainOwnedPaths({ ...DEFAULT_CONFIG, specsDir: ".pi/chain/specs" }, ".pi")).not.toContain(".pi/chain/specs");
   });
 });
 

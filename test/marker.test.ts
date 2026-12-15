@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MARKER_TYPE, batchMarker, readMarker, type MarkerEntry } from "../src/marker.ts";
+import { MARKER_TYPE, batchMarker, listeningMarker, readMarker, type MarkerEntry } from "../src/marker.ts";
 
 const custom = (data: unknown, customType = MARKER_TYPE): MarkerEntry => ({ type: "custom", customType, data });
 const message: MarkerEntry = { type: "message" };
@@ -15,6 +15,17 @@ describe("batchMarker", () => {
 
   it("reads back what it builds", () => {
     expect(readMarker([custom(batchMarker(["A", "B"]))])).toEqual({ kind: "batch", items: ["A", "B"] });
+  });
+});
+
+describe("listeningMarker", () => {
+  it("reads back what it builds", () => {
+    expect(listeningMarker()).toEqual({ kind: "listening" });
+    expect(readMarker([custom(listeningMarker())])).toEqual({ kind: "listening" });
+  });
+
+  it("is the marker of the session when it comes last", () => {
+    expect(readMarker([custom(batchMarker(["A"])), custom(listeningMarker())])).toEqual({ kind: "listening" });
   });
 });
 

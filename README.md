@@ -30,7 +30,8 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | Verification by the extension (tests, final reviewer) and one commit per item | Done |
 | `pi-subagents` executor | Planned |
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Planned |
-| Listening mode, lock, control commands | Planned |
+| Listening mode and lock | Done |
+| Control commands (stop, freeze, thaw, note) | Planned |
 | Retries, quota handling, watchdog, tmux launcher | Planned |
 | JSONL logs, `/backlog-chain-log`, `/backlog-chain-digest` | Planned |
 
@@ -86,14 +87,25 @@ A missing `.pi/chain.json` means defaults, a missing specs folder means an empty
 5. A report of `done` (or `built_awaiting_check`) is verified before it is recorded, see [Verification and commits](#verification-and-commits).
 6. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the session dispatches `/backlog-chain-next` for the next batch.
 
-The chain stops with a "Chain stopped" message when no item is ready. Before selecting a batch, `/backlog-chain-start` closes the items still `in_progress` as failed attempts.
+With no ready item the chain does not stop: it goes to [listening mode](#listening-mode). Before selecting a batch, `/backlog-chain-start` closes the items still `in_progress` as failed attempts.
 
-- **Footer status:** chain sessions show `backlog chain running...` in green while the chain works and `backlog chain paused` in grey after an abort, a stop on error, or when a chain session is reopened. The status is cleared when the chain stops on an empty queue.
+- **Footer status:** chain sessions show `backlog chain running...` in green while the chain works and `backlog chain paused` in grey after an abort, a stop on error, or when a chain session is reopened; while it waits for new specs it shows `backlog chain listening...` in green.
 - **Pausing:** pressing Escape aborts the run and pauses the chain without failing the items. To resume, either write to the agent in the same session, without leaving it (a `/reload` is fine; for example "continue"): when that run ends, the batch is closed as usual and the chain goes on. Or run `/backlog-chain-start`: the unreported items of the paused batch are closed as failed attempts ("batch closed by /backlog-chain-start before the item was reported") and the next batch starts. While a run is going, `/backlog-chain-start` and `/backlog-chain-next` are refused with a warning.
 - **After a crash:** if Pi stops while items are `in_progress`, the next time `pi` starts in the project it warns that the chain was interrupted and pre-fills the editor with `/backlog-chain-start`; press Enter to resume. The chain never restarts by itself. Those items are closed as failed attempts ("interrupted: the chain stopped before the item was reported").
 - **Reopened chain sessions:** a chain session reopened with `pi -c`, `/resume` or `/fork` keeps the title, the grey status and `chain_report`, but writing to the agent there does not continue the chain; run `/backlog-chain-start` to resume. Its leftover items are closed as interrupted.
 - **Executor:** only `direct` is available: the chain session implements the items itself. `executor: "auto"` uses it; `"pi-subagents"` stops the chain with an error until that executor is supported.
 - **Not yet:** retries are not implemented: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
+
+### Listening mode
+
+With an empty queue the chain stays alive and starts again by itself when the specs change. Started from an ordinary session, `/backlog-chain-start` with nothing ready opens a marked session that listens; from a chain session it listens in place.
+
+- **Watcher:** the specs folder is watched while listening. Changes to `README.md` and files starting with `_` are ignored. The chain reacts `watcher.debounceSeconds` after the last change, so a file still being written does not start it.
+- **Fallback poll:** every `watcher.fallbackPollMinutes` the chain checks again, in case the watcher missed an event. If the watcher cannot be opened, the poll alone keeps the chain going.
+- **Selection at every wake-up:** the ready items are recomputed; if there are none, the chain goes back to listening. A change that arrives during a selection or a run is picked up by the next poll.
+- **Lock:** before selecting and starting a session the chain takes `.pi/chain/lock` (PID and timestamp) and releases it when the session closes. If another live process holds it, the chain keeps listening and warns. A lock whose process is gone is taken over.
+- **Specs are inputs:** the specs folder is never committed, saved on a failed branch or cleaned by the chain, and uncommitted specs do not count as a dirty tree, so a spec you just wrote can start a batch.
+- **After a reload or reopen:** a reloaded listening session keeps listening; a reopened one comes back paused; run `/backlog-chain-start` to resume.
 
 ### Verification and commits
 

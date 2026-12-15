@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,9 @@ import {
 import { Type } from "typebox";
 import { batchMode, resolveExecutor } from "../../src/executor.ts";
 import {
+  hasErrorCode,
   loadChain,
+  lockPath,
   nodeFileSystem,
   prepareChain,
   readSpecTexts,
@@ -31,7 +34,17 @@ import {
   type GitExec,
   type SaveResult,
 } from "../../src/git.ts";
-import { MARKER_TYPE, batchMarker, readMarker, type SessionMarker } from "../../src/marker.ts";
+import {
+  createWakeScheduler,
+  statusFor,
+  transition,
+  type ListeningEvent,
+  type ListeningState,
+  type Timers,
+  type WakeScheduler,
+} from "../../src/listening.ts";
+import { acquireLock, releaseLock } from "../../src/lock.ts";
+import { MARKER_TYPE, batchMarker, listeningMarker, readMarker, type SessionMarker } from "../../src/marker.ts";
 import {
   MISSING_REPORT_REASON,
   REPORT_STATUSES,
@@ -126,28 +139,63 @@ const report = (ctx: ExtensionContext, notice: Notice | { level: "info"; message
   else console.error(`pi-backlog-chain: ${notice.message}`);
 };
 
-const showRunning = (ctx: ExtensionContext) => {
-  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("success", "backlog chain running..."));
+const showState = (ctx: ExtensionContext, state: ListeningState) => {
+  if (!ctx.hasUI) return;
+  const { text, color } = statusFor(state);
+  ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg(color, text));
 };
 
-const showPaused = (ctx: ExtensionContext) => {
-  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("dim", "backlog chain paused"));
-};
-
-const clearStatus = (ctx: ExtensionContext) => {
-  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
-};
+const showRunning = (ctx: ExtensionContext) => showState(ctx, "running");
+const showListening = (ctx: ExtensionContext) => showState(ctx, "listening");
+const showPaused = (ctx: ExtensionContext) => showState(ctx, "paused");
 
 const applyTitle = (ctx: ExtensionContext) => {
   if (ctx.hasUI) ctx.ui.setTitle(CHAIN_TITLE);
 };
 
-const stopMessage = (chain: LoadedChain): string => {
+const emptyQueueMessage = (chain: LoadedChain): string => {
   const statuses = [...computeStatuses(chain.items, chain.invalid, chain.state).values()];
   const needOperator = statuses.filter((entry) => NEEDS_OPERATOR.has(entry.status)).length;
   const parked = statuses.filter((entry) => entry.status === "parked_dependency").length;
-  return `Chain stopped: no ready items (${needOperator} need the operator, ${parked} parked; see ${chain.config.backlog})`;
+  return `Chain listening: no ready items (${needOperator} need the operator, ${parked} parked; see ${chain.config.backlog}). It starts again when ${chain.config.specsDir} changes.`;
 };
+
+/** True while the process `pid` exists, even one this user cannot signal. */
+const isProcessAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !hasErrorCode(error, "ESRCH");
+  }
+};
+
+/** The real timers; they do not keep the process alive, so a print-mode run still exits. */
+const realTimers: Timers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+  setInterval: (callback, ms) => setInterval(callback, ms).unref(),
+  clearInterval: (handle) => clearInterval(handle as NodeJS.Timeout),
+};
+
+/** What the listener of a listening chain needs from the configuration, as plain data. */
+interface ListenerConfig {
+  readonly specsDir: string;
+  readonly debounceMs: number;
+  readonly pollMs: number;
+}
+
+const listenerConfig = (paths: ChainPaths, config: LoadedChain["config"]): ListenerConfig => ({
+  specsDir: join(paths.root, config.specsDir),
+  debounceMs: config.watcher.debounceSeconds * 1000,
+  pollMs: config.watcher.fallbackPollMinutes * 60_000,
+});
+
+/** The watcher on the specs folder (absent when it could not be opened) and the scheduler of the wake-ups. */
+interface Listener {
+  readonly scheduler: WakeScheduler;
+  watcher?: FSWatcher;
+}
 
 /**
  * The kickoff of a new batch session could not be sent (no model, no auth): its items, still `in_progress`, become
@@ -164,12 +212,14 @@ async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[],
       return;
     }
     await persist(paths, chain, state);
+    await releaseChainLock(paths);
     showPaused(fresh);
     report(fresh, {
       level: "error",
       message: `Chain stopped: could not send the kickoff (${message}); ${closed.join(", ")} closed as failed attempt(s). Run ${START_COMMAND} to resume.`,
     });
   } catch (error) {
+    await releaseChainLock(chainPaths(fresh));
     showPaused(fresh);
     report(fresh, {
       level: "error",
@@ -203,6 +253,11 @@ async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
   offerResume(ctx, state);
 }
 
+/** Gives the chain lock back when this process holds it; a failure is harmless (the lock dies with the process). */
+async function releaseChainLock(paths: ChainPaths) {
+  await releaseLock(files, lockPath(paths), process.pid).catch(() => false);
+}
+
 /** A `chain_report` call aborted during verification: nothing is recorded and the chain is not stopped. */
 class AbortedReport extends Error {}
 
@@ -226,11 +281,98 @@ export default function (pi: ExtensionAPI) {
    * through /backlog-chain-start.
    */
   let chainActive = false;
+  /** Where this instance is in the chain's cycle. Rebuilt at every session start: a paused chain until proven otherwise. */
+  let listeningState: ListeningState = "paused";
+  /** The watcher and the wake-up scheduler of a listening chain; undefined when this instance is not listening. */
+  let listener: Listener | undefined;
+  /** True from a wake-up until the command it dispatches runs, so a second wake-up does not dispatch another. */
+  let wakePending = false;
+
+  /** Moves the cycle; a stopped chain stops listening. */
+  const applyEvent = (event: ListeningEvent) => {
+    listeningState = transition(listeningState, event);
+    if (listeningState === "paused") stopListener();
+  };
+
+  /** Closes the watcher and the timers. Idempotent: it also runs from `session_shutdown`. */
+  const stopListener = () => {
+    listener?.watcher?.close();
+    listener?.scheduler.stop();
+    listener = undefined;
+    wakePending = false;
+  };
+
+  /**
+   * Opens the watcher on the specs folder and the fallback poll. A wake-up dispatches the internal command, which
+   * recomputes the selection; it is dropped unless the chain is listening and idle. A folder that cannot be watched
+   * leaves the poll alone.
+   */
+  const startListener = (ctx: ExtensionContext, config: ListenerConfig) => {
+    stopListener();
+    const scheduler = createWakeScheduler(
+      {
+        debounceMs: config.debounceMs,
+        pollMs: config.pollMs,
+        onWake: () => {
+          if (listeningState !== "listening" || wakePending || cycleRunning || !ctx.isIdle()) return;
+          wakePending = true;
+          try {
+            pi.sendUserMessage(NEXT_COMMAND, { expandPromptTemplates: true });
+          } catch (error) {
+            wakePending = false;
+            report(ctx, { level: "warning", message: `Chain could not wake up: ${errorText(error)}` });
+          }
+        },
+      },
+      realTimers,
+    );
+    const started: Listener = { scheduler };
+    try {
+      started.watcher = watch(config.specsDir, { persistent: false }, (_eventType, filename) => {
+        scheduler.notifyChange(filename);
+      });
+      started.watcher.on("error", (error) => {
+        started.watcher?.close();
+        started.watcher = undefined;
+        report(ctx, { level: "warning", message: `Chain watcher stopped (${errorText(error)}): only the fallback poll is left` });
+      });
+    } catch (error) {
+      report(ctx, {
+        level: "warning",
+        message: `Chain cannot watch ${config.specsDir} (${errorText(error)}): only the fallback poll is left`,
+      });
+    }
+    scheduler.start();
+    listener = started;
+  };
 
   const stopChain = (ctx: ExtensionContext, message: string) => {
     chainActive = false;
+    applyEvent({ type: "stop" });
+    void releaseChainLock(chainPaths(ctx));
     report(ctx, { level: "error", message: `Chain stopped: ${message}` });
     if (marker) showPaused(ctx);
+  };
+
+  /** The chain waits for the operator: the lock is given back and the status turns grey. Nothing is reported. */
+  const pauseChain = (ctx: ExtensionContext) => {
+    chainActive = false;
+    applyEvent({ type: "stop" });
+    void releaseChainLock(chainPaths(ctx));
+    if (marker) showPaused(ctx);
+  };
+
+  /**
+   * Takes the chain lock. Returns undefined when this process holds it (taken now, or by an earlier step of this
+   * chain: the lock stays held from one batch session to the next), or the other process that holds it.
+   */
+  const takeChainLock = async (ctx: ExtensionContext, paths: ChainPaths) => {
+    const result = await acquireLock(files, lockPath(paths), process.pid, now(), isProcessAlive);
+    if (result.kind === "acquired") {
+      if (result.replacedStale) report(ctx, { level: "warning", message: `Replaced a stale chain lock (${result.replacedStale})` });
+      return undefined;
+    }
+    return result.holder.pid === process.pid ? undefined : result.holder;
   };
 
   /** `git` in the project root, through `pi.exec`. A commit runs the hooks, which may run tests: it gets their timeout. */
@@ -444,12 +586,19 @@ export default function (pi: ExtensionAPI) {
     return persist(paths, chain, state);
   };
 
-  /** Everything a chain step does before the switch. Returns plain data only, or undefined when the chain stops. */
+  /** Everything a chain step does before the switch. Returns plain data only: a batch, an empty queue, or undefined when the chain stops. */
   const prepareNextBatch = async (ctx: ExtensionCommandContext) => {
     const paths = chainPaths(ctx);
     let chain = await loadOrThrow(paths);
     await checkRepository(gitIn(ctx.cwd));
     chain = await closeLeftoverItems(ctx, paths, chain);
+
+    // An empty queue needs no clean tree: a listening chain must survive the operator's uncommitted work.
+    const batch = selectBatch(chain.items, computeStatuses(chain.items, chain.invalid, chain.state), chain.config.pointBudget);
+    if (batch.length === 0) {
+      return { kind: "empty" as const, message: emptyQueueMessage(chain), listen: listenerConfig(paths, chain.config) };
+    }
+
     // After the leftovers are saved and cleaned: any change still there is not the chain's (a session that edited
     // files after its last report, or the operator's own work) and would end up in the next item's commit.
     await ensureCleanTree(gitIn(ctx.cwd), excludedPaths(chain, paths));
@@ -457,14 +606,6 @@ export default function (pi: ExtensionAPI) {
     const executor = resolveExecutor(chain.config.executor);
     if (!executor.ok) {
       stopChain(ctx, executor.error);
-      return undefined;
-    }
-
-    const batch = selectBatch(chain.items, computeStatuses(chain.items, chain.invalid, chain.state), chain.config.pointBudget);
-    if (batch.length === 0) {
-      chainActive = false;
-      report(ctx, { level: "info", message: stopMessage(chain) });
-      if (marker) clearStatus(ctx);
       return undefined;
     }
 
@@ -483,22 +624,76 @@ export default function (pi: ExtensionAPI) {
 
     const previous = chain.state;
     await persist(paths, chain, startBatch(previous, ids, now()));
-    return { paths, ids, previous, kickoff, sessionName: `Chain: ${ids.join(", ")}` };
+    return { kind: "batch" as const, paths, ids, previous, kickoff, sessionName: `Chain: ${ids.join(", ")}` };
   };
 
-  /** One chain step: close leftovers, select a batch, open its session and send the kickoff. */
+  /**
+   * No ready items: the chain listens. A chain session (marked) waits where it is; from an ordinary session the chain
+   * opens its own listening session, so the operator's session stays untouched and the watcher lives in a marked one.
+   */
+  const startListening = async (
+    ctx: ExtensionCommandContext,
+    empty: { message: string; listen: ListenerConfig },
+    wasListening: boolean,
+  ) => {
+    applyEvent({ type: "empty" });
+    // A wake-up or a poll that finds nothing leaves a listening chain as it was: no message, no new watcher.
+    if (!wasListening) report(ctx, { level: "info", message: empty.message });
+    if (marker) {
+      chainActive = false;
+      showListening(ctx);
+      if (!wasListening || !listener) startListener(ctx, empty.listen);
+      return;
+    }
+    const result = await ctx.newSession({
+      setup: async (sessionManager) => {
+        sessionManager.appendSessionInfo("Chain: listening");
+        sessionManager.appendCustomEntry(MARKER_TYPE, listeningMarker());
+      },
+    });
+    if (result.cancelled) applyEvent({ type: "stop" });
+  };
+
+  /** One chain step: take the lock, close leftovers, select a batch, open its session and send the kickoff. */
   const runChainStep = async (ctx: ExtensionCommandContext) => {
+    const paths = chainPaths(ctx);
+    const wasListening = listeningState === "listening";
+    applyEvent({ type: "select" });
     let next: Awaited<ReturnType<typeof prepareNextBatch>>;
     try {
+      const holder = await takeChainLock(ctx, paths);
+      if (holder) {
+        const message = `another chain process (PID ${holder.pid}, for ${holder.ageSeconds} s) holds the lock`;
+        // A listening chain stays listening: the next wake-up or poll tries again.
+        if (wasListening) {
+          applyEvent({ type: "empty" });
+          report(ctx, { level: "warning", message: `Chain not started: ${message}; still listening` });
+        } else {
+          pauseChain(ctx);
+          report(ctx, { level: "warning", message: `Chain not started: ${message}` });
+        }
+        return;
+      }
       next = await prepareNextBatch(ctx);
     } catch (error) {
-      stopChain(ctx, errorText(error));
+      // A listening chain stays listening: the next wake-up or poll tries again.
+      if (wasListening) {
+        applyEvent({ type: "empty" });
+        await releaseChainLock(paths);
+        report(ctx, { level: "warning", message: `Chain step failed: ${errorText(error)}; still listening` });
+      } else stopChain(ctx, errorText(error));
       return;
     }
     if (!next) return;
+    if (next.kind === "empty") {
+      await releaseChainLock(paths);
+      await startListening(ctx, next, wasListening);
+      return;
+    }
 
     // Plain data only from here on: after the switch the old ctx and pi are stale.
     const { kickoff, sessionName, ids } = next;
+    applyEvent({ type: "found" });
     const result = await ctx.newSession({
       setup: async (sessionManager) => {
         sessionManager.appendSessionInfo(sessionName);
@@ -515,8 +710,7 @@ export default function (pi: ExtensionAPI) {
     if (!result.cancelled) return;
 
     // No switch happened, so this ctx is still the current one. Leftovers closed by this step stay closed.
-    chainActive = false;
-    if (marker) showPaused(ctx);
+    pauseChain(ctx);
     try {
       const chain = await loadOrThrow(next.paths);
       await persist(next.paths, chain, revertBatch(chain.state, next.ids, next.previous));
@@ -531,6 +725,8 @@ export default function (pi: ExtensionAPI) {
 
   /** Handler of `/backlog-chain-start` and `/backlog-chain-next`: typed by hand, the two behave the same. */
   const chainCommand = (command: string) => async (_args: string, ctx: ExtensionCommandContext) => {
+    // The command a wake-up dispatched has arrived, whether or not the guards below let it run: the next wake-up may dispatch again.
+    wakePending = false;
     if (!ctx.isProjectTrusted()) {
       report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
       return;
@@ -582,25 +778,50 @@ export default function (pi: ExtensionAPI) {
     const { chain, notices } = await prepareChain(files, chainPaths(ctx));
     for (const notice of notices) report(ctx, notice);
     if (!chain) return;
+    if (marker.kind === "listening") {
+      // The chain has just opened this session (or the operator reloaded it): it waits for changes in the specs. One
+      // reopened at startup, with /resume or with /fork stays paused until /backlog-chain-start.
+      if (live) {
+        listeningState = "listening";
+        showListening(ctx);
+        startListener(ctx, listenerConfig(chainPaths(ctx), chain.config));
+      } else showPaused(ctx);
+      if (offersResume) offerResume(ctx, chain.state);
+      return;
+    }
     registerChainReport(marker.items);
     // A live batch session goes on with the chain; one reopened (`pi -c`, /resume, /fork) keeps its tool and grey
     // status but stays out of the chain until /backlog-chain-start.
     chainActive = live;
     // Only a session the chain has just opened is running: any other one waits for the operator, and in a reloaded
     // one agent_start turns the status green on the next run.
-    if (event.reason === "new") showRunning(ctx);
-    else showPaused(ctx);
+    if (event.reason === "new") {
+      listeningState = "running";
+      showRunning(ctx);
+    } else showPaused(ctx);
     if (offersResume) offerResume(ctx, chain.state);
+  });
+
+  pi.on("session_shutdown", async (event, ctx) => {
+    stopListener();
+    // A new session is the chain's own next batch (or the operator leaving): the lock stays with this process, which
+    // takes it again at the next step. Any other end of the session gives it back.
+    if (event.reason !== "new" && ctx.isProjectTrusted()) await releaseChainLock(chainPaths(ctx));
   });
 
   pi.on("agent_start", async (_event, ctx) => {
     // In a live batch session the operator continues a paused batch by writing to the agent.
-    if (marker && chainActive) showRunning(ctx);
+    if (marker && chainActive) {
+      applyEvent({ type: "run_started" });
+      showRunning(ctx);
+    }
   });
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (!marker || !chainActive) return;
+    if (marker?.kind !== "batch" || !chainActive) return;
     if (event.aborted) {
+      // The chain stays active and keeps its lock: writing to the agent continues the batch (agent_start).
+      applyEvent({ type: "stop" });
       showPaused(ctx);
       report(ctx, {
         level: "warning",
@@ -624,14 +845,14 @@ export default function (pi: ExtensionAPI) {
       }
       // The kickoff never reached this session: the chain stopped there, an operator prompt must not resume it.
       if (kickoffFailed(state, ids)) {
-        chainActive = false;
-        showPaused(ctx);
+        pauseChain(ctx);
         return;
       }
     } catch (error) {
       stopChain(ctx, errorText(error));
       return;
     }
+    applyEvent({ type: "run_settled" });
     pi.sendUserMessage(NEXT_COMMAND, { expandPromptTemplates: true });
   });
 
