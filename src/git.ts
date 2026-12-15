@@ -47,8 +47,12 @@ export const writeTree: GitCommand = ["write-tree"];
  * Exits 0 when the paths match nothing.
  */
 export const unstageExcluded = (excluded: readonly string[]): GitCommand => ["reset", "-q", "HEAD", "--", ...excluded];
-/** Stages every change, untracked files included (ignored files stay out). */
-export const stageAll = (excluded: readonly string[]): GitCommand => ["add", "-A", ...pathspec(excluded)];
+/**
+ * Stages every change, untracked files included (ignored files stay out). It takes no exclude pathspecs: `git add`
+ * fails when an excluded path is ignored by a .gitignore (typically `.pi/chain/` or the backlog), so the chain files
+ * are unstaged afterwards with `unstageExcluded`.
+ */
+export const stageAll: GitCommand = ["add", "-A", "--", "."];
 /** Exits 1 when the index differs from HEAD, 0 when it does not. */
 export const stagedChangesQuiet = (excluded: readonly string[]): GitCommand => [
   "diff",
@@ -173,8 +177,8 @@ export async function changedFiles(git: GitExec, excluded: readonly string[]): P
  * `write-tree` take the whole index.
  */
 export async function stageChanges(git: GitExec, excluded: readonly string[]): Promise<boolean> {
+  await run(git, stageAll);
   await run(git, unstageExcluded(excluded));
-  await run(git, stageAll(excluded));
   const diff = await git(stagedChangesQuiet(excluded));
   if (diff.code === 0) return false;
   if (diff.code === 1) return true;

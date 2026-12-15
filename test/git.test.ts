@@ -13,6 +13,7 @@ import {
   porcelainStatus,
   saveAndClean,
   stageChanges,
+  stageAll,
   unstageExcluded,
   type GitResult,
 } from "../src/git.ts";
@@ -20,6 +21,7 @@ import { fakeGit } from "./helpers.ts";
 
 const EXCLUDED = [".pi/chain", "backlog.md"];
 const SPEC = ["--", ".", ":(exclude).pi/chain", ":(exclude)backlog.md"];
+const ADD_ALL = ["add", "-A", "--", "."];
 const UNSTAGE = ["reset", "-q", "HEAD", "--", ".pi/chain", "backlog.md"];
 
 /** A repository with uncommitted changes: the staged diff is not empty and no failed branch exists yet. */
@@ -157,13 +159,17 @@ describe("stageChanges", () => {
     expect(await stageChanges(dirty.git, EXCLUDED)).toBe(true);
     expect(await stageChanges(clean.git, EXCLUDED)).toBe(false);
     expect(dirty.calls).toEqual([
+      ADD_ALL,
       UNSTAGE,
-      ["add", "-A", ...SPEC],
       ["diff", "--cached", "--quiet", "HEAD", ...SPEC],
     ]);
   });
 
-  it("first resets the index entries of chain files staged by someone else, so they are never committed", async () => {
+  it("never gives `git add` the exclude pathspecs, which it refuses when an excluded path is ignored", () => {
+    expect(stageAll.join(" ")).not.toContain("exclude");
+  });
+
+  it("then resets the index entries of chain files staged by someone else, so they are never committed", async () => {
     // The index as git would hold it after a stray `git add -A`: the chain files are staged with the item's change.
     const index = new Set(["src/a.ts", ".pi/chain/state.json", "backlog.md"]);
     const { git, calls } = fakeGit((args) => {
@@ -177,7 +183,7 @@ describe("stageChanges", () => {
     });
 
     expect(await stageChanges(git, EXCLUDED)).toBe(true);
-    expect(calls[0]).toEqual(UNSTAGE);
+    expect(calls.slice(0, 2)).toEqual([ADD_ALL, UNSTAGE]);
     expect([...index]).toEqual(["src/a.ts"]);
   });
 
@@ -187,11 +193,11 @@ describe("stageChanges", () => {
     await expect(stageChanges(git, EXCLUDED)).rejects.toThrow("fatal: bad revision");
   });
 
-  it("stages nothing when the chain files cannot be unstaged", async () => {
+  it("fails when the chain files cannot be unstaged", async () => {
     const { git, calls } = fakeGit((args) => (args[0] === "reset" ? { code: 128, stderr: "fatal: index.lock exists" } : undefined));
 
     await expect(stageChanges(git, EXCLUDED)).rejects.toThrow(`git ${UNSTAGE.join(" ")} failed: fatal: index.lock exists`);
-    expect(calls).toEqual([UNSTAGE]);
+    expect(calls).toEqual([ADD_ALL, UNSTAGE]);
   });
 });
 
@@ -229,8 +235,8 @@ describe("saveAndClean", () => {
       commit: "save456",
     });
     expect(calls).toEqual([
+      ADD_ALL,
       UNSTAGE,
-      ["add", "-A", ...SPEC],
       ["diff", "--cached", "--quiet", "HEAD", ...SPEC],
       ["write-tree"],
       ["commit-tree", "tree123", "-p", "HEAD", "-m", "AUTH-1: failed attempt 2, saved by the backlog chain"],
@@ -257,7 +263,7 @@ describe("saveAndClean", () => {
     const { git, calls } = fakeGit();
 
     expect(await saveAndClean(git, EXCLUDED, "AUTH-1", 1)).toEqual({ kind: "clean" });
-    expect(calls.map((args) => args[0])).toEqual(["reset", "add", "diff"]);
+    expect(calls.map((args) => args[0])).toEqual(["add", "reset", "diff"]);
   });
 
   it("picks a free name when the branch already exists", async () => {
