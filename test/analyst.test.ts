@@ -1,0 +1,539 @@
+import { describe, expect, it } from "vitest";
+import {
+  ANALYSIS_STATUS,
+  ANALYSIS_TITLE,
+  addItem,
+  analystLockPath,
+  analystToolGate,
+  analystWriteDirs,
+  checkAnalystWritePath,
+  checkPromotion,
+  drainPromotionQueue,
+  itemContentErrors,
+  itemIdError,
+  nodeRealPath,
+  promoteCommitMessage,
+  promoteDraft,
+  promoteQueueDir,
+  queuePromotion,
+  queuedPromotions,
+  updateItem,
+  withAnalystLock,
+  withoutDisabledTools,
+  type LockOwner,
+  type RealPath,
+} from "../src/analyst.ts";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import type { ChainPaths } from "../src/files.ts";
+import { fakeGit, memoryFs, stateWith } from "./helpers.ts";
+
+const ROOT = "/p";
+const PATHS: ChainPaths = { root: ROOT, configDir: ".pi" };
+const CONFIG = { specsDir: "docs/specs", analystStagingDir: ".pi/chain/staging" };
+const ALLOWED = analystWriteDirs(CONFIG);
+const SPEC = "---\nsize: S\narea: core\n---\n\n# A-01: Something\n";
+const OTHER_SPEC = "---\nsize: M\n---\n\n# A-01: Something else\n";
+
+/**
+ * A `RealPath` over a fixed table: each existing path maps to its real path (itself, or a symlink's target); a
+ * missing entry does not exist; an Error entry throws.
+ */
+const realpaths =
+  (table: Readonly<Record<string, string | Error>>): RealPath =>
+  async (path) => {
+    const entry = table[path];
+    if (entry instanceof Error) throw entry;
+    return entry ?? null;
+  };
+
+const PROJECT = realpaths({
+  "/": "/",
+  "/p": "/p",
+  "/p/docs": "/p/docs",
+  "/p/docs/specs": "/p/docs/specs",
+  "/p/docs/specs/A-01.md": "/p/docs/specs/A-01.md",
+  "/p/docs/specs/escape": "/etc",
+  "/p/docs/specs/inner": "/p/docs/specs/real-inner",
+  "/p/docs/specs/real-inner": "/p/docs/specs/real-inner",
+  "/p/docs/specs/link.md": "/p/src/index.ts",
+  "/p/docs/specs/broken": new Error("/p/docs/specs/broken is a symlink to a missing target"),
+  "/p/src": "/p/src",
+  "/p/src/index.ts": "/p/src/index.ts",
+  "/p/.pi": "/p/.pi",
+  "/p/.pi/chain": "/p/.pi/chain",
+});
+
+const check = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath(input, ROOT, ALLOWED, realpath);
+
+describe("session look", () => {
+  it("has the analysis title and a yellow status", () => {
+    expect(ANALYSIS_TITLE).toBe("π Analysis");
+    expect(ANALYSIS_STATUS).toEqual({ text: "backlog analysis", color: "warning" });
+  });
+});
+
+describe("withoutDisabledTools", () => {
+  it("removes bash and the subagent tools, keeping the order of the rest", () => {
+    expect(withoutDisabledTools(["read", "bash", "edit", "subagent", "write", "subagents_enable", "chain_add_item"])).toEqual([
+      "read",
+      "edit",
+      "write",
+      "chain_add_item",
+    ]);
+  });
+});
+
+describe("analystToolGate", () => {
+  it("blocks bash, powershell and the subagent tools", () => {
+    for (const name of ["bash", "powershell", "subagent", "subagents_enable"]) {
+      const gate = analystToolGate(name);
+      expect(gate.kind).toBe("block");
+      if (gate.kind === "block") expect(gate.reason).toContain(name);
+    }
+  });
+
+  it("checks the path of write and edit", () => {
+    expect(analystToolGate("write")).toEqual({ kind: "check_path" });
+    expect(analystToolGate("edit")).toEqual({ kind: "check_path" });
+  });
+
+  it("allows reading tools and the chain tools", () => {
+    for (const name of ["read", "grep", "find", "ls", "chain_add_item", "chain_promote_item"]) {
+      expect(analystToolGate(name)).toEqual({ kind: "allow" });
+    }
+  });
+});
+
+describe("checkAnalystWritePath", () => {
+  it("accepts a new or existing file in the specs folder and in the staging folder", async () => {
+    expect(await check("docs/specs/A-01.md")).toEqual({ ok: true, path: "/p/docs/specs/A-01.md" });
+    expect(await check("docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+    // The staging folder does not exist yet: its nearest existing parent is resolved.
+    expect(await check(".pi/chain/staging/B-01.md")).toEqual({ ok: true, path: "/p/.pi/chain/staging/B-01.md" });
+    expect(await check(".pi/chain/staging/new/deep/B-01.md")).toEqual({ ok: true, path: "/p/.pi/chain/staging/new/deep/B-01.md" });
+  });
+
+  it("drops a leading @ and accepts an absolute path inside an allowed folder", async () => {
+    expect(await check("@docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+    expect(await check("/p/docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+  });
+
+  it("accepts .. that stays inside an allowed folder", async () => {
+    expect(await check("docs/specs/sub/../B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+  });
+
+  it("refuses files elsewhere in the project, the folders themselves and other chain files", async () => {
+    for (const path of ["src/index.ts", "README.md", "docs/other.md", "docs/specs", ".pi/chain/state.json", ".pi/chain/staging", ".pi/chain.json"]) {
+      const result = await check(path);
+      expect(result.ok, path).toBe(false);
+    }
+    expect(await check("src/index.ts")).toEqual({
+      ok: false,
+      reason: "src/index.ts is outside docs/specs and .pi/chain/staging: analysis sessions write specs and drafts only",
+    });
+  });
+
+  it("refuses traversal out of an allowed folder and paths outside the project", async () => {
+    expect((await check("docs/specs/../../src/index.ts")).ok).toBe(false);
+    expect(await check("docs/specs/../../../etc/passwd")).toEqual({ ok: false, reason: "docs/specs/../../../etc/passwd is outside the project" });
+    expect(await check("/etc/passwd")).toEqual({ ok: false, reason: "/etc/passwd is outside the project" });
+    expect(await check("@/etc/passwd")).toEqual({ ok: false, reason: "@/etc/passwd is outside the project" });
+    expect(await check("..")).toEqual({ ok: false, reason: ".. is outside the project" });
+    expect((await check("/p")).ok).toBe(false);
+  });
+
+  it("refuses a sibling folder whose name starts like the project", async () => {
+    expect(await check("/p2/docs/specs/A-01.md")).toEqual({ ok: false, reason: "/p2/docs/specs/A-01.md is outside the project" });
+  });
+
+  it("follows symlinks: a link inside the specs folder pointing elsewhere is refused", async () => {
+    expect((await check("docs/specs/escape/passwd")).ok).toBe(false);
+    expect((await check("docs/specs/link.md")).ok).toBe(false);
+    expect(await check("docs/specs/inner/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/real-inner/B-01.md" });
+  });
+
+  it("follows a symlinked specs folder to its target", async () => {
+    const linked = realpaths({ "/": "/", "/p": "/p", "/p/docs": "/p/docs", "/p/docs/specs": "/data/specs", "/p/.pi": "/p/.pi" });
+    expect(await check("docs/specs/B-01.md", linked)).toEqual({ ok: true, path: "/data/specs/B-01.md" });
+  });
+
+  it("fails closed when the path is missing, not a string or cannot be resolved", async () => {
+    for (const input of [undefined, null, 3, {}, ["docs/specs/A.md"], "", "  "]) {
+      expect(await check(input)).toEqual({ ok: false, reason: "the path is missing" });
+    }
+    expect(await check("docs/specs/broken/B-01.md")).toEqual({
+      ok: false,
+      reason: "docs/specs/broken/B-01.md could not be resolved: /p/docs/specs/broken is a symlink to a missing target",
+    });
+    const nothing: RealPath = async () => null;
+    expect((await check("docs/specs/B-01.md", nothing)).ok).toBe(false);
+  });
+
+  it("refuses ~ and file: forms, which Pi resolves outside the project", async () => {
+    expect((await check("~/notes.md")).ok).toBe(false);
+    expect((await check("~")).ok).toBe(false);
+    expect((await check("file:///p/docs/specs/B-01.md")).ok).toBe(false);
+  });
+
+  it("turns unicode spaces into plain spaces, as Pi's file tools do", async () => {
+    expect(await check("docs/specs/My\u00A0spec.md")).toEqual({ ok: true, path: "/p/docs/specs/My spec.md" });
+  });
+});
+
+describe("nodeRealPath", () => {
+  const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+
+  it("returns the real path of an existing path", async () => {
+    const realpath = nodeRealPath({ realpath: async (path) => `/real${path}`, lstat: async () => ({}) });
+    expect(await realpath("/p/a")).toBe("/real/p/a");
+  });
+
+  it("returns null when nothing exists at the path", async () => {
+    const realpath = nodeRealPath({
+      realpath: async () => {
+        throw enoent();
+      },
+      lstat: async () => {
+        throw enoent();
+      },
+    });
+    expect(await realpath("/p/a")).toBeNull();
+  });
+
+  it("throws for a symlink to a missing target", async () => {
+    const realpath = nodeRealPath({
+      realpath: async () => {
+        throw enoent();
+      },
+      lstat: async () => ({}),
+    });
+    await expect(realpath("/p/link")).rejects.toThrow("/p/link is a symlink to a missing target");
+  });
+
+  it("throws any other error", async () => {
+    const denied = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    const realpath = nodeRealPath({
+      realpath: async () => {
+        throw denied;
+      },
+      lstat: async () => ({}),
+    });
+    await expect(realpath("/p/a")).rejects.toBe(denied);
+  });
+});
+
+describe("itemIdError and itemContentErrors", () => {
+  it("accepts a valid id and spec", () => {
+    expect(itemIdError("A-01")).toBeUndefined();
+    expect(itemContentErrors("A-01", SPEC)).toEqual([]);
+  });
+
+  it("refuses ids starting with _ and ids naming ignored or invalid files", () => {
+    expect(itemIdError("_template")).toBe("_template: ids starting with _ name ignored files, not items");
+    expect(itemIdError("README")).toBe("README: README.md is an ignored file, not an item");
+    expect(itemIdError("../A")).toContain("is not a valid item id");
+    expect(itemIdError("a/b")).toContain("is not a valid item id");
+    expect(itemIdError("")).toContain("is not a valid item id");
+  });
+
+  it("reports the frontmatter errors of parseItem", () => {
+    expect(itemContentErrors("A-01", "---\nsize: XL\n---\n")).toEqual(["A-01: size must be one of S, M, L"]);
+    expect(itemContentErrors("A-01", "---\nid: B-01\n---\n")).toEqual(["A-01: id B-01 does not match file name A-01"]);
+  });
+});
+
+describe("addItem", () => {
+  it("writes a new draft atomically into the staging folder", async () => {
+    const { fs, files, ops } = memoryFs();
+
+    expect(await addItem(fs, ROOT, CONFIG, { id: "A-01", folder: "staging", content: SPEC })).toEqual({
+      ok: true,
+      value: ".pi/chain/staging/A-01.md",
+    });
+    expect(files.get("/p/.pi/chain/staging/A-01.md")).toBe(SPEC);
+    expect(ops).toContainEqual({ op: "rename", from: "/p/.pi/chain/staging/.A-01.md.tmp", to: "/p/.pi/chain/staging/A-01.md" });
+  });
+
+  it("writes a new spec into the specs folder", async () => {
+    const { fs, files } = memoryFs();
+
+    expect(await addItem(fs, ROOT, CONFIG, { id: "A-01", folder: "specs", content: SPEC })).toEqual({ ok: true, value: "docs/specs/A-01.md" });
+    expect(files.get("/p/docs/specs/A-01.md")).toBe(SPEC);
+  });
+
+  it("refuses an invalid spec and writes nothing", async () => {
+    const { fs, files } = memoryFs();
+
+    expect(await addItem(fs, ROOT, CONFIG, { id: "A-01", folder: "staging", content: "---\nmode: fast\n---\n" })).toEqual({
+      ok: false,
+      error: "invalid spec: A-01: mode must be one of direct, pipeline, heavy",
+    });
+    expect(files.size).toBe(0);
+  });
+
+  it("refuses ids starting with _", async () => {
+    const { fs, files } = memoryFs();
+
+    const result = await addItem(fs, ROOT, CONFIG, { id: "_template", folder: "specs", content: SPEC });
+    expect(result.ok).toBe(false);
+    expect(files.size).toBe(0);
+  });
+
+  it("refuses an id that already exists in the target folder or in the specs folder", async () => {
+    const { fs, files } = memoryFs({ "/p/docs/specs/A-01.md": OTHER_SPEC, "/p/.pi/chain/staging/B-01.md": OTHER_SPEC });
+
+    expect(await addItem(fs, ROOT, CONFIG, { id: "A-01", folder: "staging", content: SPEC })).toEqual({
+      ok: false,
+      error: "A-01 already exists as docs/specs/A-01.md: use chain_update_item to change it",
+    });
+    expect((await addItem(fs, ROOT, CONFIG, { id: "B-01", folder: "staging", content: SPEC.replace("A-01", "B-01") })).ok).toBe(false);
+    expect(files.has("/p/.pi/chain/staging/A-01.md")).toBe(false);
+    expect(files.get("/p/.pi/chain/staging/B-01.md")).toBe(OTHER_SPEC);
+  });
+});
+
+describe("updateItem", () => {
+  it("rewrites an existing spec or draft atomically", async () => {
+    const { fs, files } = memoryFs({ "/p/docs/specs/A-01.md": OTHER_SPEC, "/p/.pi/chain/staging/A-01.md": OTHER_SPEC });
+
+    expect(await updateItem(fs, ROOT, CONFIG, stateWith({ "A-01": "done" }), { id: "A-01", folder: "specs", content: SPEC })).toEqual({
+      ok: true,
+      value: "docs/specs/A-01.md",
+    });
+    expect(await updateItem(fs, ROOT, CONFIG, stateWith({}), { id: "A-01", folder: "staging", content: SPEC })).toEqual({
+      ok: true,
+      value: ".pi/chain/staging/A-01.md",
+    });
+    expect(files.get("/p/docs/specs/A-01.md")).toBe(SPEC);
+    expect(files.get("/p/.pi/chain/staging/A-01.md")).toBe(SPEC);
+  });
+
+  it("refuses a missing spec", async () => {
+    const { fs } = memoryFs();
+
+    expect(await updateItem(fs, ROOT, CONFIG, stateWith({}), { id: "A-01", folder: "specs", content: SPEC })).toEqual({
+      ok: false,
+      error: "docs/specs/A-01.md does not exist: use chain_add_item to create it",
+    });
+  });
+
+  it("refuses the spec of an in_progress item and leaves it unchanged", async () => {
+    const { fs, files } = memoryFs({ "/p/docs/specs/A-01.md": OTHER_SPEC });
+
+    const result = await updateItem(fs, ROOT, CONFIG, stateWith({ "A-01": "in_progress" }), { id: "A-01", folder: "specs", content: SPEC });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("A-01 is in progress in the chain");
+    expect(files.get("/p/docs/specs/A-01.md")).toBe(OTHER_SPEC);
+  });
+
+  it("allows a draft of an id that is in progress: the draft is not the running spec", async () => {
+    const { fs } = memoryFs({ "/p/.pi/chain/staging/A-01.md": OTHER_SPEC });
+
+    const result = await updateItem(fs, ROOT, CONFIG, stateWith({ "A-01": "in_progress" }), { id: "A-01", folder: "staging", content: SPEC });
+    expect(result.ok).toBe(true);
+  });
+
+  it("refuses an invalid spec and ids starting with _", async () => {
+    const { fs, files } = memoryFs({ "/p/docs/specs/A-01.md": OTHER_SPEC, "/p/docs/specs/_template.md": "x" });
+
+    expect((await updateItem(fs, ROOT, CONFIG, stateWith({}), { id: "A-01", folder: "specs", content: "---\npriority: 0\n---\n" })).ok).toBe(false);
+    expect((await updateItem(fs, ROOT, CONFIG, stateWith({}), { id: "_template", folder: "specs", content: SPEC })).ok).toBe(false);
+    expect(files.get("/p/docs/specs/A-01.md")).toBe(OTHER_SPEC);
+    expect(files.get("/p/docs/specs/_template.md")).toBe("x");
+  });
+});
+
+/** A lock owner whose other processes are all alive. */
+const owner = (pid = 100): LockOwner => ({ pid, now: () => "2026-12-11T19:30:00.000Z", isAlive: () => true });
+const heldBy = (pid: number) => JSON.stringify({ pid, acquiredAt: "2026-12-11T19:29:00.000Z" });
+
+describe("withAnalystLock", () => {
+  it("runs the work holding the analyst lock, then gives it back", async () => {
+    const { fs, files } = memoryFs();
+    let heldDuringWork = false;
+
+    const result = await withAnalystLock(fs, PATHS, owner(), async () => {
+      heldDuringWork = files.has(analystLockPath(PATHS));
+      return 7;
+    });
+
+    expect(result).toEqual({ kind: "done", value: 7 });
+    expect(heldDuringWork).toBe(true);
+    expect(analystLockPath(PATHS)).toBe("/p/.pi/chain/analyst.lock");
+    expect(files.has(analystLockPath(PATHS))).toBe(false);
+  });
+
+  it("is busy while another live process holds the lock, and does not run the work", async () => {
+    const { fs, files } = memoryFs({ [analystLockPath(PATHS)]: heldBy(200) });
+    let ran = false;
+
+    const result = await withAnalystLock(fs, PATHS, owner(), async () => {
+      ran = true;
+    });
+
+    expect(result).toEqual({ kind: "busy", pid: 200 });
+    expect(ran).toBe(false);
+    expect(files.get(analystLockPath(PATHS))).toBe(heldBy(200));
+  });
+
+  it("gives the lock back when the work throws", async () => {
+    const { fs, files } = memoryFs();
+
+    await expect(
+      withAnalystLock(fs, PATHS, owner(), async () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(files.has(analystLockPath(PATHS))).toBe(false);
+  });
+});
+
+const DRAFT = "/p/.pi/chain/staging/A-01.md";
+const SPEC_PATH = "/p/docs/specs/A-01.md";
+const COMMIT_ARGS = ["commit", "-q", "--only", "-m", "A-01: add spec", "--", "docs/specs/A-01.md"];
+const headIs = (commit: string) => (args: readonly string[]) => (args[0] === "rev-parse" ? { stdout: `${commit}\n` } : undefined);
+
+describe("checkPromotion", () => {
+  it("returns the text of a valid draft", async () => {
+    const { fs } = memoryFs({ [DRAFT]: SPEC });
+
+    expect(await checkPromotion(fs, ROOT, CONFIG, "A-01")).toEqual({ ok: true, value: SPEC });
+  });
+
+  it("refuses a missing draft, an invalid draft, an existing id and ids starting with _", async () => {
+    expect(await checkPromotion(memoryFs().fs, ROOT, CONFIG, "A-01")).toEqual({
+      ok: false,
+      error: "there is no draft .pi/chain/staging/A-01.md to promote",
+    });
+    expect((await checkPromotion(memoryFs({ [DRAFT]: "---\nsize: XL\n---\n" }).fs, ROOT, CONFIG, "A-01")).ok).toBe(false);
+    expect(await checkPromotion(memoryFs({ [DRAFT]: SPEC, [SPEC_PATH]: OTHER_SPEC }).fs, ROOT, CONFIG, "A-01")).toEqual({
+      ok: false,
+      error: "A-01 already exists as docs/specs/A-01.md: not promoted",
+    });
+    expect((await checkPromotion(memoryFs({ "/p/.pi/chain/staging/_x.md": SPEC }).fs, ROOT, CONFIG, "_x")).ok).toBe(false);
+  });
+});
+
+describe("promoteDraft", () => {
+  it("moves the draft into the specs folder and commits that file alone", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC });
+    const { git, calls } = fakeGit(headIs("abc123"));
+
+    expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({ ok: true, value: "abc123" });
+    expect(files.get(SPEC_PATH)).toBe(SPEC);
+    expect(files.has(DRAFT)).toBe(false);
+    expect(calls).toEqual([["add", "--", "docs/specs/A-01.md"], COMMIT_ARGS, ["rev-parse", "HEAD"]]);
+    expect(promoteCommitMessage("A-01")).toBe("A-01: add spec");
+  });
+
+  it("refuses an id that already exists and touches nothing", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC, [SPEC_PATH]: OTHER_SPEC });
+    const { git, calls } = fakeGit();
+
+    expect((await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).ok).toBe(false);
+    expect(files.get(SPEC_PATH)).toBe(OTHER_SPEC);
+    expect(files.get(DRAFT)).toBe(SPEC);
+    expect(calls).toEqual([]);
+  });
+
+  it("moves the spec back to the staging folder when the commit fails", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC });
+    const { git } = fakeGit((args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined));
+
+    expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({
+      ok: false,
+      error: "git commit failed: hook failed; the draft is back in .pi/chain/staging/A-01.md",
+    });
+    expect(files.get(DRAFT)).toBe(SPEC);
+    expect(files.has(SPEC_PATH)).toBe(false);
+  });
+
+  it("says where the spec is left when it cannot be moved back", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC }, { rename: DRAFT });
+    const { git } = fakeGit((args) => (args[0] === "add" ? { code: 1, stderr: "paths are ignored" } : undefined));
+
+    const result = await promoteDraft(fs, git, ROOT, CONFIG, "A-01");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("it is left as docs/specs/A-01.md");
+    expect(files.get(SPEC_PATH)).toBe(SPEC);
+  });
+});
+
+describe("promotion queue", () => {
+  it("records queued promotions and lists their ids, skipping temporary files", async () => {
+    const { fs, files } = memoryFs({ "/p/.pi/chain/promote-queue/.Z.json.tmp": "{}" });
+
+    await queuePromotion(fs, PATHS, "B-01", "2026-12-11T19:30:00.000Z");
+    await queuePromotion(fs, PATHS, "A-01", "2026-12-11T19:31:00.000Z");
+
+    expect(promoteQueueDir(PATHS)).toBe("/p/.pi/chain/promote-queue");
+    expect(JSON.parse(files.get("/p/.pi/chain/promote-queue/A-01.json") ?? "")).toEqual({ id: "A-01", requestedAt: "2026-12-11T19:31:00.000Z" });
+    expect(await queuedPromotions(fs, PATHS)).toEqual(["A-01", "B-01"]);
+  });
+
+  it("lists nothing when the queue folder does not exist", async () => {
+    expect(await queuedPromotions(memoryFs().fs, PATHS)).toEqual([]);
+  });
+});
+
+describe("drainPromotionQueue", () => {
+  it("does nothing and runs no git without queued promotions", async () => {
+    const { fs, ops } = memoryFs();
+    const { git, calls } = fakeGit();
+
+    expect(await drainPromotionQueue(fs, git, PATHS, CONFIG, owner())).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(ops.some((op) => op.op === "create")).toBe(false);
+  });
+
+  it("promotes each queued draft, reports refusals, and empties the queue", async () => {
+    const { fs, files } = memoryFs({
+      [DRAFT]: SPEC,
+      "/p/.pi/chain/staging/B-01.md": "---\nsize: S\n---\n",
+      "/p/docs/specs/B-01.md": OTHER_SPEC,
+      "/p/.pi/chain/promote-queue/A-01.json": "{}",
+      "/p/.pi/chain/promote-queue/B-01.json": "{}",
+      "/p/.pi/chain/promote-queue/C-01.json": "{}",
+    });
+    const { git } = fakeGit(headIs("abc123"));
+
+    expect(await drainPromotionQueue(fs, git, PATHS, CONFIG, owner())).toEqual([
+      { id: "A-01", ok: true, commit: "abc123" },
+      { id: "B-01", ok: false, error: "B-01 already exists as docs/specs/B-01.md: not promoted" },
+      { id: "C-01", ok: false, error: "there is no draft .pi/chain/staging/C-01.md to promote" },
+    ]);
+    expect(files.get(SPEC_PATH)).toBe(SPEC);
+    expect(await queuedPromotions(fs, PATHS)).toEqual([]);
+    expect(files.has(analystLockPath(PATHS))).toBe(false);
+  });
+
+  it("leaves the queue for the next batch while another analysis session writes", async () => {
+    const { fs, files } = memoryFs({
+      [DRAFT]: SPEC,
+      "/p/.pi/chain/promote-queue/A-01.json": "{}",
+      [analystLockPath(PATHS)]: heldBy(200),
+    });
+    const { git, calls } = fakeGit();
+
+    expect(await drainPromotionQueue(fs, git, PATHS, CONFIG, owner())).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(files.get(DRAFT)).toBe(SPEC);
+    expect(await queuedPromotions(fs, PATHS)).toEqual(["A-01"]);
+  });
+
+  it("removes a queued promotion whose commit failed, with the draft back in staging", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC, "/p/.pi/chain/promote-queue/A-01.json": "{}" });
+    const { git } = fakeGit((args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined));
+
+    const [outcome] = await drainPromotionQueue(fs, git, PATHS, CONFIG, owner());
+    expect(outcome?.ok).toBe(false);
+    expect(files.get(DRAFT)).toBe(SPEC);
+    expect(await queuedPromotions(fs, PATHS)).toEqual([]);
+  });
+});
+
+describe("analystWriteDirs", () => {
+  it("is the specs folder and the staging folder of the configuration", () => {
+    expect(analystWriteDirs(DEFAULT_CONFIG)).toEqual(["docs/specs", ".pi/chain/staging"]);
+  });
+});

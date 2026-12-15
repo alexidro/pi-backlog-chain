@@ -293,6 +293,30 @@ export async function commitGitignore(git: GitExec): Promise<GitignoreCommitResu
   return branch.code === 0 && name !== "" ? { ok: true, branch: name } : { ok: true };
 }
 
+/** Stages one file: a new file must be in the index before `commit --only` accepts its path. */
+export const stageFile = (file: string): GitCommand => ["add", "--", file];
+/** Commits one file alone: other staged files stay staged and out of the commit. Hooks run. */
+export const commitFileOnly = (message: string, file: string): GitCommand => ["commit", "-q", "--only", "-m", message, "--", file];
+/** Puts the index entry of one file back to HEAD (none for a file HEAD does not have); the file is left alone. */
+export const unstageFile = (file: string): GitCommand => ["reset", "-q", "--", file];
+
+/**
+ * Commits one file (a path relative to the project root) alone, with hooks. When git refuses, the file's index entry
+ * goes back to HEAD, so nothing is left staged; the error is returned, not thrown.
+ */
+export async function commitSingleFile(git: GitExec, file: string, message: string): Promise<CommitResult> {
+  const added = await git(stageFile(file));
+  if (added.code !== 0) return { ok: false, error: `${commandText(stageFile(file))} failed: ${firstErrorLine(added)}` };
+  const committed = await git(commitFileOnly(message, file));
+  if (committed.code !== 0) {
+    const error = `git commit failed: ${firstErrorLine(committed)}`;
+    const reset = await git(unstageFile(file));
+    if (reset.code === 0) return { ok: false, error };
+    return { ok: false, error: `${error}; ${file} is still staged (${commandText(unstageFile(file))} failed: ${firstErrorLine(reset)})` };
+  }
+  return { ok: true, commit: await run(git, headCommit) };
+}
+
 async function freeBranchName(git: GitExec, base: string): Promise<string> {
   for (const candidate of branchCandidates(base)) {
     if ((await git(branchExists(candidate))).code !== 0) return candidate;

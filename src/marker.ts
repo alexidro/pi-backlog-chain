@@ -12,7 +12,12 @@ export interface ListeningMarker {
   readonly kind: "listening";
 }
 
-export type SessionMarker = BatchMarker | ListeningMarker;
+/** Marker of an analysis session: opened by `/backlog-chain-analysis`, it can read code and write specs only. */
+export interface AnalysisMarker {
+  readonly kind: "analysis";
+}
+
+export type SessionMarker = BatchMarker | ListeningMarker | AnalysisMarker;
 
 /** The fields of a Pi session entry that the marker lookup reads. */
 export interface MarkerEntry {
@@ -29,6 +34,10 @@ export function listeningMarker(): ListeningMarker {
   return { kind: "listening" };
 }
 
+export function analysisMarker(): AnalysisMarker {
+  return { kind: "analysis" };
+}
+
 const isItemList = (value: unknown): value is readonly string[] =>
   Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && id.length > 0);
 
@@ -36,6 +45,7 @@ function parseMarker(data: unknown): SessionMarker | undefined {
   if (typeof data !== "object" || data === null) return undefined;
   const { kind, items } = data as { kind?: unknown; items?: unknown };
   if (kind === "listening") return listeningMarker();
+  if (kind === "analysis") return analysisMarker();
   return kind === "batch" && isItemList(items) ? batchMarker(items) : undefined;
 }
 

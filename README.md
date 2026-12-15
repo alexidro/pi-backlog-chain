@@ -13,7 +13,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 - **Fresh context.** Every batch runs in a new Pi session.
 - **Whoever implements does not self-certify.** The extension runs the tests itself and starts a separate, read-only Pi process as the final reviewer. Accepted items get one commit each.
 - **Parking instead of stopping.** Items that are failed, invalid or waiting for the operator park their dependents. The rest of the queue keeps going.
-- **Analyst in parallel** (planned). `/backlog-chain-analysis` will open a session that can read the code and write specs but nothing else, so you can add items while the chain runs.
+- **Analyst in parallel.** `/backlog-chain-analysis` opens a session that can read the code and write specs but nothing else, so you can add items while the chain runs.
 - **Pluggable execution.** Work is done through [pi-subagents](https://github.com/nicobailon/pi-subagents) when it is installed, or directly by the chain session otherwise.
 
 ## Status
@@ -29,7 +29,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | Interactive setup, `/backlog-chain-setup` and `/backlog-chain-config`, global settings file | Done |
 | Verification by the extension (tests, final reviewer) and one commit per item | Done |
 | `pi-subagents` executor (detected over its event-bus RPC) | Done |
-| `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Planned |
+| `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Working (awaiting the operator's manual check) |
 | Listening mode and lock | Done |
 | Control commands (stop, freeze, thaw, note) | Planned |
 | Retries, quota handling, watchdog, tmux launcher | Planned |
@@ -67,6 +67,7 @@ It can also be passed as Pi's initial message: `pi "/backlog-chain-start"`. The 
 | `/backlog-chain-config` | Changes the settings of an initialized project, starting from the current values |
 | `/backlog-chain-start` | Starts the chain, or resumes it after a pause, a stop or a crash |
 | `/backlog-chain-next` | Internal: the chain dispatches it by itself after every batch. Typed by hand it works like `/backlog-chain-start` |
+| `/backlog-chain-analysis` | Opens an analysis session that can read code and write specs only (see [Analysis sessions](#analysis-sessions)) |
 
 Each chain session is marked with a `backlog-chain` custom entry in its session file, which lists the items it owns. Only marked sessions get the chain's behavior: the terminal title "π Chain", the footer status, the `chain_report` tool and the `backlog.md` regeneration. An ordinary `pi` session in the same project is left alone.
 
@@ -126,6 +127,15 @@ With an empty queue the chain stays alive and starts again by itself when the sp
 - **Lock:** before selecting and starting a session the chain takes `.pi/chain/lock` (PID and timestamp) and releases it when the session closes. If another live process holds it, the chain keeps listening and warns. A lock whose process is gone is taken over.
 - **Specs are inputs:** the specs folder is never committed, saved on a failed branch or cleaned by the chain, and uncommitted specs do not count as a dirty tree, so a spec you just wrote can start a batch.
 - **After a reload or reopen:** a reloaded listening session keeps listening; a reopened one comes back paused; run `/backlog-chain-start` to resume.
+
+### Analysis sessions
+
+`/backlog-chain-analysis` (needs an initialized, trusted project) opens a new session marked as an analysis session: title "π Analysis" and a yellow `backlog analysis` footer status. Run it in another terminal while the chain works; it is refused in a session that is running, listening or opening the chain, and the chain commands (`/backlog-chain-start`, `/backlog-chain-next`) are refused inside an analysis session.
+
+- **Restrictions**, from the first turn and after `/reload`: `bash`, `subagent` and `subagents_enable` are disabled, and `write` and `edit` are blocked outside `specsDir` and `analystStagingDir` (paths are resolved, `..`, symlinks and a leading `@` included; anything that cannot be resolved is refused). `/new` or `/resume` opens an ordinary session and leaves analysis mode.
+- **Tools**, registered only in analysis sessions: `chain_add_item` and `chain_update_item` validate the spec like the chain does and write it atomically into `specsDir` or `analystStagingDir` (ids starting with `_` are refused). Updating the spec of an item that is `in_progress` is refused. A short-lived `.pi/chain/analyst.lock` keeps two analysis sessions from writing at once.
+- **Promotion:** `chain_promote_item` moves a valid draft from `analystStagingDir` to `specsDir` after you approve it in the session, and refuses an id that already exists. The promotion is committed on its own (`<ID>: add spec`, only that file). While a chain is running it is queued in `.pi/chain/promote-queue/` and applied between two batches, before the next clean-tree check, so it never lands between an item's stage and commit.
+- **Limits:** only `bash`, `powershell`, `subagent` and `subagents_enable` are blocked, and only `write` and `edit` have their paths checked. File-writing tools added by other extensions are not covered. If `specsDir` is ignored by git, the promotion commit fails and the draft stays in staging.
 
 ### Verification and commits
 

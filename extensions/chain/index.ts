@@ -11,7 +11,30 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { DEFAULT_CONFIG, type Executor } from "../../src/config.ts";
+import {
+  ANALYSIS_STATUS,
+  ANALYSIS_TITLE,
+  ANALYST_BUSY_MESSAGE,
+  ANALYST_DISABLED_TOOLS,
+  ANALYST_FOLDERS,
+  addItem,
+  analystFileName,
+  analystToolGate,
+  analystWriteDirs,
+  checkAnalystWritePath,
+  checkPromotion,
+  drainPromotionQueue,
+  nodeRealPath,
+  promoteCommitMessage,
+  promoteDraft,
+  queuePromotion,
+  updateItem,
+  withAnalystLock,
+  withoutDisabledTools,
+  type AnalystFolder,
+  type LockOwner,
+} from "../../src/analyst.ts";
+import { DEFAULT_CONFIG, type ChainConfig, type Executor } from "../../src/config.ts";
 import { batchMode, resolveExecutor } from "../../src/executor.ts";
 import {
   NOT_INITIALIZED_MESSAGE,
@@ -21,6 +44,8 @@ import {
   isInitialized,
   loadChain,
   loadConfig,
+  loadSpecs,
+  loadState,
   lockPath,
   nodeFileSystem,
   prepareChain,
@@ -54,7 +79,14 @@ import {
   type WakeScheduler,
 } from "../../src/listening.ts";
 import { acquireLock, releaseLock } from "../../src/lock.ts";
-import { MARKER_TYPE, batchMarker, listeningMarker, readMarker, type SessionMarker } from "../../src/marker.ts";
+import {
+  MARKER_TYPE,
+  analysisMarker,
+  batchMarker,
+  listeningMarker,
+  readMarker,
+  type SessionMarker,
+} from "../../src/marker.ts";
 import {
   MISSING_REPORT_REASON,
   REPORT_STATUSES,
@@ -118,7 +150,7 @@ import {
   type SetupPlan,
 } from "../../src/setup.ts";
 import type { GlobalConfig } from "../../src/global-config.ts";
-import type { ChainState } from "../../src/state.ts";
+import { EMPTY_STATE, type ChainState } from "../../src/state.ts";
 import { computeStatuses } from "../../src/status.ts";
 import {
   REVIEW_TIMEOUT_MS,
@@ -141,6 +173,7 @@ const START_COMMAND = "/backlog-chain-start";
 const NEXT_COMMAND = "/backlog-chain-next";
 const SETUP_COMMAND = "/backlog-chain-setup";
 const CONFIG_COMMAND = "/backlog-chain-config";
+const ANALYSIS_COMMAND = "/backlog-chain-analysis";
 const RUN_SETUP = "Run setup now";
 const CANCEL = "Cancel";
 const CHAIN_TITLE = "π Chain";
@@ -213,8 +246,14 @@ const showRunning = (ctx: ExtensionContext) => showState(ctx, "running");
 const showListening = (ctx: ExtensionContext) => showState(ctx, "listening");
 const showPaused = (ctx: ExtensionContext) => showState(ctx, "paused");
 
-const applyTitle = (ctx: ExtensionContext) => {
-  if (ctx.hasUI) ctx.ui.setTitle(CHAIN_TITLE);
+const showAnalysis = (ctx: ExtensionContext) => {
+  if (!ctx.hasUI) return;
+  ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg(ANALYSIS_STATUS.color, ANALYSIS_STATUS.text));
+};
+
+/** "π Analysis" in analysis sessions, "π Chain" in the chain's own sessions. */
+const applyTitle = (ctx: ExtensionContext, sessionMarker: SessionMarker) => {
+  if (ctx.hasUI) ctx.ui.setTitle(sessionMarker.kind === "analysis" ? ANALYSIS_TITLE : CHAIN_TITLE);
 };
 
 const emptyQueueMessage = (chain: LoadedChain): string => {
@@ -315,6 +354,57 @@ async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
     return;
   }
   offerResume(ctx, state);
+}
+
+/** This process as the owner of the analyst lock. */
+const lockOwner: LockOwner = { pid: process.pid, now, isAlive: isProcessAlive };
+
+/** Resolves the real paths the analysis write guard compares. */
+const realPath = nodeRealPath(fsp);
+
+const AnalystItemParams = Type.Object({
+  id: Type.String({ description: "Item id: the spec file name without .md, such as ANL-02" }),
+  folder: Type.Unsafe<AnalystFolder>({
+    type: "string",
+    enum: [...ANALYST_FOLDERS],
+    description:
+      "staging: a draft in the staging folder, which becomes an item only when promoted with chain_promote_item; specs: an item in the specs folder, which the chain can pick up from its next batch",
+  }),
+  content: Type.String({ description: "The whole spec file: the YAML frontmatter between --- lines, then the body" }),
+});
+
+const PromoteItemParams = Type.Object({
+  id: Type.String({ description: "Id of the draft to promote: its file name in the staging folder without .md" }),
+});
+
+/** The project settings for an analysis tool; problems become an Error with the reason. */
+async function analystConfig(paths: ChainPaths): Promise<ChainConfig> {
+  const loaded = await loadConfig(files, paths);
+  if (loaded.kind === "not_initialized") throw new ProjectNotInitialized();
+  if (loaded.kind !== "ok") throw new Error(`invalid ${configFileName(paths)}: ${loaded.errors.join("; ")}`);
+  return loaded.config;
+}
+
+/** Runs a spec write of an analysis tool under the analyst lock; another session writing makes it fail with "retry". */
+async function underAnalystLock<T>(paths: ChainPaths, work: () => Promise<T>): Promise<T> {
+  const locked = await withAnalystLock(files, paths, lockOwner, work);
+  if (locked.kind === "busy") throw new Error(`${ANALYST_BUSY_MESSAGE} (PID ${locked.pid})`);
+  return locked.value;
+}
+
+/**
+ * The `tool_call` guard of a `write` or `edit` in an analysis session: blocked unless the path is inside the specs or
+ * staging folder. It fails closed: an untrusted project, unreadable settings or an unresolvable path block the call.
+ */
+async function analystWriteBlock(ctx: ExtensionContext, path: unknown): Promise<{ block: true; reason: string } | undefined> {
+  if (!ctx.isProjectTrusted()) return { block: true, reason: "the project is not trusted: analysis sessions write nothing" };
+  try {
+    const config = await analystConfig(chainPaths(ctx));
+    const checked = await checkAnalystWritePath(path, ctx.cwd, analystWriteDirs(config), realPath);
+    return checked.ok ? undefined : { block: true, reason: checked.reason };
+  } catch (error) {
+    return { block: true, reason: `the path could not be checked: ${errorText(error)}` };
+  }
 }
 
 /** Gives the chain lock back when this process holds it; a failure is harmless (the lock dies with the process). */
@@ -596,6 +686,9 @@ export default function (pi: ExtensionAPI) {
   /** Whether pi-subagents is there, found at `session_start` of a batch session; verification reads it. */
   let batchSubagents: SubagentsDetection | undefined;
 
+  /** True in a session the chain opened for itself (batch or listening); false in ordinary and analysis sessions. */
+  const isChainSession = () => marker !== undefined && marker.kind !== "analysis";
+
   /** Moves the cycle; a stopped chain stops listening. */
   const applyEvent = (event: ListeningEvent) => {
     listeningState = transition(listeningState, event);
@@ -661,7 +754,7 @@ export default function (pi: ExtensionAPI) {
     applyEvent({ type: "stop" });
     void releaseChainLock(chainPaths(ctx));
     report(ctx, { level: "error", message: notice });
-    if (marker) showPaused(ctx);
+    if (isChainSession()) showPaused(ctx);
   };
 
   /** The chain finds `chain.json` gone on its own: it stops without a dialog, since nobody may be at the keyboard. */
@@ -673,7 +766,7 @@ export default function (pi: ExtensionAPI) {
     chainActive = false;
     applyEvent({ type: "stop" });
     void releaseChainLock(chainPaths(ctx));
-    if (marker) showPaused(ctx);
+    if (isChainSession()) showPaused(ctx);
   };
 
   /**
@@ -912,6 +1005,144 @@ export default function (pi: ExtensionAPI) {
       },
     });
 
+  /**
+   * Turns off `bash` and the subagent tools. Run at session start and before every run, since another extension may
+   * register or turn them on later; the `tool_call` guard blocks them anyway.
+   */
+  const restrictAnalystTools = (ctx: ExtensionContext) => {
+    const active = pi.getActiveTools();
+    const allowed = withoutDisabledTools(active);
+    if (allowed.length !== active.length) pi.setActiveTools(allowed);
+    const left = pi.getActiveTools().filter((name) => ANALYST_DISABLED_TOOLS.includes(name));
+    if (left.length > 0) {
+      report(ctx, { level: "warning", message: `Analysis session: ${left.join(", ")} could not be turned off; their calls are still blocked` });
+    }
+  };
+
+  /** Promotes the draft now when no chain holds the lock, or queues it for the running chain. */
+  const promoteOrQueue = async (ctx: ExtensionContext, paths: ChainPaths, config: ChainConfig, id: string) => {
+    const lock = await acquireLock(files, lockPath(paths), process.pid, now(), isProcessAlive);
+    if (lock.kind === "held" && lock.holder.pid !== process.pid) {
+      await queuePromotion(files, paths, id, now());
+      return { kind: "queued" as const, pid: lock.holder.pid };
+    }
+    try {
+      return { kind: "promoted" as const, result: await promoteDraft(files, gitIn(ctx.cwd), paths.root, config, id) };
+    } finally {
+      // Held by this process already (taken by an earlier chain step here, no chain running now): left as it was.
+      if (lock.kind === "acquired") await releaseChainLock(paths);
+    }
+  };
+
+  const toolText = (text: string, details: Record<string, unknown>) => ({ content: [{ type: "text" as const, text }], details });
+
+  /** The tools of analysis sessions: write specs and drafts, promote a draft. Registered only in analysis sessions. */
+  const registerAnalystTools = () => {
+    pi.registerTool({
+      name: "chain_add_item",
+      label: "Add chain item",
+      description:
+        "Create a new backlog spec: a draft in the staging folder, or an item in the specs folder. The frontmatter is validated and the file written atomically; an existing id is refused.",
+      promptSnippet: "Create a new backlog spec or draft",
+      promptGuidelines: [
+        "Use chain_add_item to create specs: write new items as drafts (folder staging) unless the operator asks for the specs folder.",
+      ],
+      parameters: AnalystItemParams,
+      executionMode: "sequential",
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const paths = chainPaths(ctx);
+        const config = await analystConfig(paths);
+        const result = await underAnalystLock(paths, () => addItem(files, paths.root, config, params));
+        if (!result.ok) throw new Error(result.error);
+        return toolText(`${params.id} written to ${result.value}.`, { id: params.id, file: result.value });
+      },
+    });
+
+    pi.registerTool({
+      name: "chain_update_item",
+      label: "Update chain item",
+      description:
+        "Replace the whole text of an existing backlog spec or draft. The frontmatter is validated and the file written atomically. The spec of an item the chain has in progress cannot change.",
+      promptSnippet: "Change an existing backlog spec or draft",
+      promptGuidelines: ["Use chain_update_item to change a spec or draft, passing the whole new file text."],
+      parameters: AnalystItemParams,
+      executionMode: "sequential",
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const paths = chainPaths(ctx);
+        const config = await analystConfig(paths);
+        let state = EMPTY_STATE;
+        if (params.folder === "specs") {
+          const loaded = await loadState(files, paths);
+          if (!loaded.ok) throw new Error(`invalid ${stateFileName(paths)}: ${loaded.errors.join("; ")}`);
+          state = loaded.state;
+        }
+        const result = await underAnalystLock(paths, () => updateItem(files, paths.root, config, state, params));
+        if (!result.ok) throw new Error(result.error);
+        return toolText(`${result.value} updated.`, { id: params.id, file: result.value });
+      },
+    });
+
+    pi.registerTool({
+      name: "chain_promote_item",
+      label: "Promote chain draft",
+      description:
+        "Promote a draft from the staging folder to the specs folder, after the operator approves it in the session. The spec is committed alone; while the chain runs, the promotion is queued and applied between two batches.",
+      promptSnippet: "Promote a reviewed draft to a backlog item",
+      promptGuidelines: ["Call chain_promote_item only after the operator has reviewed the draft; it asks the operator to confirm."],
+      parameters: PromoteItemParams,
+      executionMode: "sequential",
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const { id } = params;
+        const paths = chainPaths(ctx);
+        const config = await analystConfig(paths);
+        const checked = await checkPromotion(files, paths.root, config, id);
+        if (!checked.ok) throw new Error(checked.error);
+        if (!ctx.hasUI) throw new Error(`${id} not promoted: the operator must approve the promotion in the interactive session`);
+        const draftName = analystFileName(config, "staging", id);
+        const specName = analystFileName(config, "specs", id);
+        const approved = await ctx.ui.confirm(
+          `Promote ${id} to ${config.specsDir}?`,
+          `${draftName} becomes ${specName}, committed alone as "${promoteCommitMessage(id)}". The chain can pick it up from its next batch.`,
+          signal ? { signal } : undefined,
+        );
+        if (!approved) return toolText(`The operator did not approve: ${id} was not promoted.`, { id, promoted: false });
+        const done = await underAnalystLock(paths, () => promoteOrQueue(ctx, paths, config, id));
+        if (done.kind === "queued") {
+          return toolText(
+            `${id} is queued: the chain (PID ${done.pid}) is running and promotes it between two batches, before its next batch. The draft stays in ${draftName} until then; the outcome shows in the chain's terminal.`,
+            { id, promoted: false, queued: true },
+          );
+        }
+        if (!done.result.ok) throw new Error(done.result.error);
+        return toolText(`${id} promoted to ${specName} and committed as ${done.result.value}.`, {
+          id,
+          promoted: true,
+          commit: done.result.value,
+        });
+      },
+    });
+  };
+
+  /**
+   * Session start of an analysis session, also after /reload: the restrictions come first and apply even in an
+   * untrusted project; the tools need the project's settings.
+   */
+  const startAnalysisSession = async (ctx: ExtensionContext) => {
+    showAnalysis(ctx);
+    restrictAnalystTools(ctx);
+    if (!ctx.isProjectTrusted()) {
+      report(ctx, { level: "warning", message: "Analysis session: the project is not trusted, so the analysis tools are off and no file can be written" });
+      return;
+    }
+    try {
+      await analystConfig(chainPaths(ctx));
+    } catch (error) {
+      report(ctx, { level: "warning", message: `Analysis session: ${errorText(error)}; writes are blocked until it is fixed` });
+    }
+    registerAnalystTools();
+    restrictAnalystTools(ctx);
+  };
+
   /** Closes the items an earlier batch left `in_progress` and saves their changes; returns the updated chain. */
   const closeLeftoverItems = async (ctx: ExtensionContext, paths: ChainPaths, chain: LoadedChain) => {
     const closing = closeLeftovers(chain.state, leftoverSessionMarker, now());
@@ -927,12 +1158,35 @@ export default function (pi: ExtensionAPI) {
     return persist(paths, chain, state);
   };
 
+  /**
+   * Applies the spec promotions that analysis sessions queued while the chain held the lock: between two batches,
+   * before the clean-tree check. A refused or failed one is reported and never stops the chain. Returns the chain
+   * with its specs reloaded when a spec was added.
+   */
+  const applyQueuedPromotions = async (ctx: ExtensionContext, paths: ChainPaths, chain: LoadedChain) => {
+    let outcomes: Awaited<ReturnType<typeof drainPromotionQueue>>;
+    try {
+      outcomes = await drainPromotionQueue(files, gitIn(ctx.cwd), paths, chain.config, lockOwner);
+    } catch (error) {
+      report(ctx, { level: "warning", message: `Queued spec promotions not applied: ${errorText(error)}` });
+      return chain;
+    }
+    for (const outcome of outcomes) {
+      if (outcome.ok) {
+        report(ctx, { level: "info", message: `${outcome.id} promoted to ${chain.config.specsDir} and committed as ${outcome.commit}` });
+      } else report(ctx, { level: "warning", message: `${outcome.id} not promoted: ${outcome.error}` });
+    }
+    if (!outcomes.some((outcome) => outcome.ok)) return chain;
+    return { ...chain, ...(await loadSpecs(files, join(paths.root, chain.config.specsDir))) };
+  };
+
   /** Everything a chain step does before the switch. Returns plain data only: a batch, an empty queue, or undefined when the chain stops. */
   const prepareNextBatch = async (ctx: ExtensionCommandContext) => {
     const paths = chainPaths(ctx);
     let chain = await loadOrThrow(paths);
     await checkRepository(gitIn(ctx.cwd));
     chain = await closeLeftoverItems(ctx, paths, chain);
+    chain = await applyQueuedPromotions(ctx, paths, chain);
 
     // An empty queue needs no clean tree: a listening chain must survive the operator's uncommitted work.
     const batch = selectBatch(chain.items, computeStatuses(chain.items, chain.invalid, chain.state), chain.config.pointBudget);
@@ -981,7 +1235,7 @@ export default function (pi: ExtensionAPI) {
     applyEvent({ type: "empty" });
     // A wake-up or a poll that finds nothing leaves a listening chain as it was: no message, no new watcher.
     if (!wasListening) report(ctx, { level: "info", message: empty.message });
-    if (marker) {
+    if (isChainSession()) {
       chainActive = false;
       showListening(ctx);
       if (!wasListening || !listener) startListener(ctx, empty.listen);
@@ -1071,6 +1325,13 @@ export default function (pi: ExtensionAPI) {
     // dispatch again. Only /backlog-chain-next is ever dispatched; /backlog-chain-start is always typed by hand.
     const dispatchedByChain = command === NEXT_COMMAND && nextDispatched;
     nextDispatched = false;
+    if (marker?.kind === "analysis") {
+      report(ctx, {
+        level: "warning",
+        message: `${command} refused: this is an analysis session. Run the chain from another terminal: open pi there and type ${START_COMMAND}.`,
+      });
+      return;
+    }
     if (!ctx.isProjectTrusted()) {
       report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
       return;
@@ -1081,7 +1342,7 @@ export default function (pi: ExtensionAPI) {
     }
     // Pi runs extension commands at once, even while the agent streams: refuse instead of closing a running batch.
     if (!ctx.isIdle()) {
-      const after = marker && chainActive ? "the chain goes on by itself when the run settles" : "run it again when the run is over";
+      const after = isChainSession() && chainActive ? "the chain goes on by itself when the run settles" : "run it again when the run is over";
       report(ctx, { level: "warning", message: `${command} ignored: a run is still going in this session; ${after}` });
       return;
     }
@@ -1139,6 +1400,36 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("backlog-chain-analysis", {
+    description: "Open an analysis session: it reads code and writes specs only, alongside the chain",
+    handler: async (_args, ctx) => {
+      if (!ctx.isProjectTrusted()) {
+        report(ctx, { level: "warning", message: "Analysis session not opened: the project is not trusted" });
+        return;
+      }
+      // Leaving this session would stop the chain that runs or listens here, with its lock still held.
+      if (cycleRunning || chainActive || listeningState === "listening") {
+        report(ctx, {
+          level: "warning",
+          message: `Analysis session not opened: the chain runs in this session. Open pi in another terminal and type ${ANALYSIS_COMMAND} there.`,
+        });
+        return;
+      }
+      if (!ctx.isIdle()) {
+        report(ctx, { level: "warning", message: `${ANALYSIS_COMMAND} ignored: a run is still going in this session; run it again when the run is over` });
+        return;
+      }
+      if (!(await requireInitialized(ctx, setupServices(ctx), false, () => {}))) return;
+      const result = await ctx.newSession({
+        setup: async (sessionManager) => {
+          sessionManager.appendSessionInfo("Analysis");
+          sessionManager.appendCustomEntry(MARKER_TYPE, analysisMarker());
+        },
+      });
+      if (result.cancelled) report(ctx, { level: "info", message: "Analysis session not opened: the new session was cancelled" });
+    },
+  });
+
   pi.on("session_start", async (event, ctx) => {
     marker = readMarker(ctx.sessionManager.getEntries());
     batchSubagents = undefined;
@@ -1151,7 +1442,11 @@ export default function (pi: ExtensionAPI) {
       if (offersResume && ctx.isProjectTrusted()) await offerResumeInOrdinarySession(ctx);
       return;
     }
-    applyTitle(ctx);
+    applyTitle(ctx, marker);
+    if (marker.kind === "analysis") {
+      await startAnalysisSession(ctx);
+      return;
+    }
     if (!ctx.isProjectTrusted()) {
       report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
       return;
@@ -1247,6 +1542,19 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_info_changed", async (_event, ctx) => {
-    if (marker) applyTitle(ctx);
+    if (marker) applyTitle(ctx, marker);
+  });
+
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (marker?.kind === "analysis") restrictAnalystTools(ctx);
+  });
+
+  // Analysis sessions only: every other session is left alone.
+  pi.on("tool_call", async (event, ctx) => {
+    if (marker?.kind !== "analysis") return undefined;
+    const gate = analystToolGate(event.toolName);
+    if (gate.kind === "allow") return undefined;
+    if (gate.kind === "block") return { block: true, reason: gate.reason };
+    return analystWriteBlock(ctx, (event.input as { path?: unknown }).path);
   });
 }

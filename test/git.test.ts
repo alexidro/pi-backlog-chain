@@ -6,6 +6,7 @@ import {
   checkRepository,
   commitGitignore,
   commitMessage,
+  commitSingleFile,
   commitStaged,
   ensureCleanTree,
   failedBranchName,
@@ -384,6 +385,47 @@ describe("commitGitignore", () => {
     const { git, calls } = fakeGit((args) => (args[0] === "add" ? { code: 1, stderr: "paths are ignored" } : undefined));
 
     expect(await commitGitignore(git)).toEqual({ ok: false, error: "git add -- .gitignore failed: paths are ignored" });
+    expect(calls).toEqual([ADD]);
+  });
+});
+
+describe("commitSingleFile", () => {
+  const FILE = "docs/specs/A-01.md";
+  const ADD = ["add", "--", FILE];
+  const COMMIT = ["commit", "-q", "--only", "-m", "A-01: add spec", "--", FILE];
+  const RESET = ["reset", "-q", "--", FILE];
+  const HEAD = ["rev-parse", "HEAD"];
+
+  it("stages and commits the file alone, then returns the commit", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "rev-parse" ? { stdout: "abc123\n" } : undefined));
+
+    expect(await commitSingleFile(git, FILE, "A-01: add spec")).toEqual({ ok: true, commit: "abc123" });
+    expect(calls).toEqual([ADD, COMMIT, HEAD]);
+    expect(calls.some((call) => call.includes("-A") || call.includes("."))).toBe(false);
+  });
+
+  it("unstages the file when a hook refuses the commit", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "commit" ? { code: 1, stderr: "lint failed\nmore" } : undefined));
+
+    expect(await commitSingleFile(git, FILE, "A-01: add spec")).toEqual({ ok: false, error: "git commit failed: lint failed" });
+    expect(calls).toEqual([ADD, COMMIT, RESET]);
+  });
+
+  it("says the file is still staged when unstaging it fails too", async () => {
+    const { git } = fakeGit((args) =>
+      args[0] === "commit" ? { code: 128, stderr: "Author identity unknown" } : args[0] === "reset" ? { code: 128, stderr: "index locked" } : undefined,
+    );
+
+    expect(await commitSingleFile(git, FILE, "A-01: add spec")).toEqual({
+      ok: false,
+      error: `git commit failed: Author identity unknown; ${FILE} is still staged (git reset -q -- ${FILE} failed: index locked)`,
+    });
+  });
+
+  it("does not commit when staging fails", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "add" ? { code: 1, stderr: "paths are ignored" } : undefined));
+
+    expect(await commitSingleFile(git, FILE, "A-01: add spec")).toEqual({ ok: false, error: `git add -- ${FILE} failed: paths are ignored` });
     expect(calls).toEqual([ADD]);
   });
 });
