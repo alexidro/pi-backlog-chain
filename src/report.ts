@@ -242,6 +242,33 @@ export function isLiveBatchSession(sessionStartReason: string): boolean {
   return sessionStartReason === "new" || sessionStartReason === "reload";
 }
 
+/** What `reportGate` needs to know about the session that calls `chain_report`. */
+export interface ReportGateInput {
+  /** The session is a live batch session (see `isLiveBatchSession`). */
+  readonly live: boolean;
+  /** The chain goes on from this session (see the `chainActive` flag of the extension). */
+  readonly chainActive: boolean;
+  /** Why the chain stopped in this session; set only by an error stop, never by a pause (Escape). */
+  readonly stopReason?: string;
+}
+
+/**
+ * Tells the agent that the chain stopped and it must end its turn: a report after an error stop would be verified
+ * and committed together with the files or state that caused the stop.
+ */
+export const STOPPED_REPORT_ERROR =
+  "The chain has stopped in this session, so this report was not accepted and nothing was committed: end your turn now without further changes.";
+
+/**
+ * Decides whether a `chain_report` is accepted: refused only after an error stop, which `stopReason` records. A pause
+ * (Escape) records no reason and writing to the agent continues the batch, so its reports are accepted; so are those of
+ * a reopened (not live) session, which no stop in memory covers.
+ */
+export function reportGate(input: ReportGateInput): ReportCheck {
+  if (input.stopReason === undefined) return { ok: true };
+  return { ok: false, error: `${STOPPED_REPORT_ERROR} Reason: ${input.stopReason}` };
+}
+
 export interface ClosedLeftover {
   readonly id: string;
   readonly reason: string;

@@ -50,6 +50,7 @@ import {
   REPORT_STATUSES,
   applyReport,
   applyVerification,
+  reportGate,
   reportResultText,
   closeBatch,
   closeLeftovers,
@@ -281,6 +282,12 @@ export default function (pi: ExtensionAPI) {
    * through /backlog-chain-start.
    */
   let chainActive = false;
+  /**
+   * Why the chain stopped on an error in this instance; undefined when it has not. Set by `stopChain` only, so a pause
+   * (Escape) leaves it unset, and cleared when /backlog-chain-start or /backlog-chain-next runs. While set,
+   * `chain_report` refuses every report.
+   */
+  let stopReason: string | undefined;
   /** Where this instance is in the chain's cycle. Rebuilt at every session start: a paused chain until proven otherwise. */
   let listeningState: ListeningState = "paused";
   /** The watcher and the wake-up scheduler of a listening chain; undefined when this instance is not listening. */
@@ -348,6 +355,7 @@ export default function (pi: ExtensionAPI) {
 
   const stopChain = (ctx: ExtensionContext, message: string) => {
     chainActive = false;
+    stopReason = message;
     applyEvent({ type: "stop" });
     void releaseChainLock(chainPaths(ctx));
     report(ctx, { level: "error", message: `Chain stopped: ${message}` });
@@ -474,6 +482,9 @@ export default function (pi: ExtensionAPI) {
       parameters: ChainReportParams,
       executionMode: "sequential",
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        // First, before any git or state work: after a stop nothing may be staged, verified, written or committed.
+        const gate = reportGate({ live: leftoverSessionMarker !== undefined, chainActive, stopReason });
+        if (!gate.ok) throw new Error(gate.error);
         const member = validateBatchMember(batchItems, params.item);
         if (!member.ok) throw new Error(member.error);
         const paths = chainPaths(ctx);
@@ -741,6 +752,7 @@ export default function (pi: ExtensionAPI) {
       report(ctx, { level: "warning", message: `${command} ignored: a run is still going in this session; ${after}` });
       return;
     }
+    stopReason = undefined;
     cycleRunning = true;
     try {
       await runChainStep(ctx);

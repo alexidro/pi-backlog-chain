@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CLOSED_BY_START_REASON,
+  STOPPED_REPORT_ERROR,
   INTERRUPTED_REASON,
   MISSING_REPORT_REASON,
   applyReport,
@@ -12,6 +13,7 @@ import {
   isLiveBatchSession,
   kickoffFailedReason,
   leftoverReason,
+  reportGate,
   reportResultText,
   revertBatch,
   startBatch,
@@ -373,6 +375,34 @@ describe("isLiveBatchSession", () => {
 
   it("is false for a session reopened at Pi's startup, through /resume or through /fork", () => {
     for (const reason of ["startup", "resume", "fork"]) expect(isLiveBatchSession(reason)).toBe(false);
+  });
+});
+
+describe("reportGate", () => {
+  it("accepts a report while the chain is active", () => {
+    expect(reportGate({ live: true, chainActive: true })).toEqual({ ok: true });
+  });
+
+  it("refuses a report after the chain stopped on an error, telling the agent to end its turn", () => {
+    const gate = reportGate({ live: true, chainActive: false, stopReason: "verification failed: tests did not run" });
+
+    expect(gate).toEqual({
+      ok: false,
+      error: `${STOPPED_REPORT_ERROR} Reason: verification failed: tests did not run`,
+    });
+    expect(STOPPED_REPORT_ERROR).toContain("end your turn");
+  });
+
+  it("refuses a report after an error stop even if the chain flag is still set", () => {
+    expect(reportGate({ live: true, chainActive: true, stopReason: "state write failed" }).ok).toBe(false);
+  });
+
+  it("accepts a report after a pause by Escape, which records no stop reason", () => {
+    expect(reportGate({ live: true, chainActive: false })).toEqual({ ok: true });
+  });
+
+  it("accepts a report in a reopened (not live) session, as before", () => {
+    expect(reportGate({ live: false, chainActive: false })).toEqual({ ok: true });
   });
 });
 
