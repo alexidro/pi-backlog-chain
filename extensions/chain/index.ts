@@ -20,13 +20,13 @@ import {
   addItem,
   analystFileName,
   analystToolGate,
-  analystWriteDirs,
-  checkAnalystWritePath,
+  checkAnalystWrite,
   checkPromotion,
   drainPromotionQueue,
   nodeRealPath,
   promoteCommitMessage,
-  promoteDraft,
+  promotedText,
+  promoteNow,
   queuePromotion,
   updateItem,
   withAnalystLock,
@@ -394,13 +394,17 @@ async function underAnalystLock<T>(paths: ChainPaths, work: () => Promise<T>): P
 
 /**
  * The `tool_call` guard of a `write` or `edit` in an analysis session: blocked unless the path is inside the specs or
- * staging folder. It fails closed: an untrusted project, unreadable settings or an unresolvable path block the call.
+ * staging folder, and for the spec of an item the chain has in progress. It fails closed: an untrusted project,
+ * unreadable settings or state, or an unresolvable path block the call.
  */
 async function analystWriteBlock(ctx: ExtensionContext, path: unknown): Promise<{ block: true; reason: string } | undefined> {
   if (!ctx.isProjectTrusted()) return { block: true, reason: "the project is not trusted: analysis sessions write nothing" };
   try {
-    const config = await analystConfig(chainPaths(ctx));
-    const checked = await checkAnalystWritePath(path, ctx.cwd, analystWriteDirs(config), realPath);
+    const paths = chainPaths(ctx);
+    const config = await analystConfig(paths);
+    const loaded = await loadState(files, paths);
+    if (!loaded.ok) return { block: true, reason: `invalid ${stateFileName(paths)}: ${loaded.errors.join("; ")}` };
+    const checked = await checkAnalystWrite(path, ctx.cwd, config, loaded.state, realPath);
     return checked.ok ? undefined : { block: true, reason: checked.reason };
   } catch (error) {
     return { block: true, reason: `the path could not be checked: ${errorText(error)}` };
@@ -1027,7 +1031,7 @@ export default function (pi: ExtensionAPI) {
       return { kind: "queued" as const, pid: lock.holder.pid };
     }
     try {
-      return { kind: "promoted" as const, result: await promoteDraft(files, gitIn(ctx.cwd), paths.root, config, id) };
+      return { kind: "promoted" as const, result: await promoteNow(files, gitIn(ctx.cwd), paths, config, id) };
     } finally {
       // Held by this process already (taken by an earlier chain step here, no chain running now): left as it was.
       if (lock.kind === "acquired") await releaseChainLock(paths);
@@ -1102,7 +1106,7 @@ export default function (pi: ExtensionAPI) {
         const specName = analystFileName(config, "specs", id);
         const approved = await ctx.ui.confirm(
           `Promote ${id} to ${config.specsDir}?`,
-          `${draftName} becomes ${specName}, committed alone as "${promoteCommitMessage(id)}". The chain can pick it up from its next batch.`,
+          `${draftName} becomes ${specName}, committed alone as "${promoteCommitMessage(id)}" unless git ignores it. The chain can pick it up from its next batch.`,
           signal ? { signal } : undefined,
         );
         if (!approved) return toolText(`The operator did not approve: ${id} was not promoted.`, { id, promoted: false });
@@ -1114,10 +1118,11 @@ export default function (pi: ExtensionAPI) {
           );
         }
         if (!done.result.ok) throw new Error(done.result.error);
-        return toolText(`${id} promoted to ${specName} and committed as ${done.result.value}.`, {
+        const promoted = done.result.value;
+        return toolText(`${promotedText(config, id, promoted)}.`, {
           id,
           promoted: true,
-          commit: done.result.value,
+          ...(promoted.kind === "committed" ? { commit: promoted.commit } : { committed: false }),
         });
       },
     });
@@ -1173,7 +1178,7 @@ export default function (pi: ExtensionAPI) {
     }
     for (const outcome of outcomes) {
       if (outcome.ok) {
-        report(ctx, { level: "info", message: `${outcome.id} promoted to ${chain.config.specsDir} and committed as ${outcome.commit}` });
+        report(ctx, { level: "info", message: promotedText(chain.config, outcome.id, outcome.promoted) });
       } else report(ctx, { level: "warning", message: `${outcome.id} not promoted: ${outcome.error}` });
     }
     if (!outcomes.some((outcome) => outcome.ok)) return chain;

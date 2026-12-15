@@ -293,6 +293,17 @@ export async function commitGitignore(git: GitExec): Promise<GitignoreCommitResu
   return branch.code === 0 && name !== "" ? { ok: true, branch: name } : { ok: true };
 }
 
+/** Exits 0 when git ignores `file` (a path relative to the project root, which need not exist), 1 when it does not. */
+export const checkIgnored = (file: string): GitCommand => ["check-ignore", "-q", "--", file];
+
+/** Whether git ignores `file`, so `git add` would refuse it; throws when git cannot tell. */
+export async function isIgnoredByGit(git: GitExec, file: string): Promise<boolean> {
+  const result = await git(checkIgnored(file));
+  if (result.code === 0) return true;
+  if (result.code === 1) return false;
+  throw new Error(`${commandText(checkIgnored(file))} failed: ${firstErrorLine(result)}`);
+}
+
 /** Stages one file: a new file must be in the index before `commit --only` accepts its path. */
 export const stageFile = (file: string): GitCommand => ["add", "--", file];
 /** Commits one file alone: other staged files stay staged and out of the commit. Hooks run. */

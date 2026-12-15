@@ -1,7 +1,7 @@
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { ChainConfig } from "./config.ts";
 import { hasErrorCode, isSpecFileName, writeAtomic, type ChainPaths, type FileSystem } from "./files.ts";
-import { commitSingleFile, type GitExec } from "./git.ts";
+import { commitSingleFile, isIgnoredByGit, type GitExec } from "./git.ts";
 import { isValidId, parseItem } from "./item.ts";
 import { acquireLock, releaseLock } from "./lock.ts";
 import type { ChainState } from "./state.ts";
@@ -132,6 +132,36 @@ export async function checkAnalystWritePath(
   return { ok: false, reason: outside };
 }
 
+/** Why the spec of an item the chain has `in_progress` cannot change: the running session read the old one. */
+const inProgressSpecError = (id: string) =>
+  `${id} is in progress in the chain: its spec cannot change now. Pass the change to the running session with /backlog-chain-note, or update the spec after the item is closed`;
+
+/**
+ * The `write` and `edit` guard of analysis sessions: `checkAnalystWritePath` over the specs and staging folders, and
+ * a refusal for the spec of an item `state` has `in_progress`, matched on real paths so a link or a `..` form cannot
+ * get around it. A specs folder that cannot be resolved refuses the write.
+ */
+export async function checkAnalystWrite(
+  input: unknown,
+  root: string,
+  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  state: ChainState,
+  realpath: RealPath,
+): Promise<PathCheck> {
+  const checked = await checkAnalystWritePath(input, root, analystWriteDirs(config), realpath);
+  if (!checked.ok) return checked;
+  let specsDir: string;
+  try {
+    specsDir = await realPathOf(resolve(root, config.specsDir), realpath);
+  } catch (error) {
+    return { ok: false, reason: `${config.specsDir} could not be resolved: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const name = basename(checked.path);
+  if (dirname(checked.path) !== specsDir || !name.endsWith(".md")) return checked;
+  const id = name.slice(0, -".md".length);
+  return state.items[id]?.status === "in_progress" ? { ok: false, reason: `${input}: ${inProgressSpecError(id)}` } : checked;
+}
+
 /** Where an analysis tool writes: `staging` is `analystStagingDir` (drafts), `specs` is `specsDir` (items). */
 export const ANALYST_FOLDERS = ["staging", "specs"] as const;
 export type AnalystFolder = (typeof ANALYST_FOLDERS)[number];
@@ -215,9 +245,7 @@ export async function updateItem(
     return failed(`${name} does not exist: use chain_add_item to create it`);
   }
   if (request.folder === "specs" && state.items[request.id]?.status === "in_progress") {
-    return failed(
-      `${request.id} is in progress in the chain: its spec cannot change now. Update it after the item is closed, or pass the details to the running session with /backlog-chain-note`,
-    );
+    return failed(inProgressSpecError(request.id));
   }
   await writeAtomic(fs, join(root, name), request.content);
   return { ok: true, value: name };
@@ -280,10 +308,22 @@ export async function checkPromotion(
   return { ok: true, value: text };
 }
 
+/** How a draft was promoted: committed alone, or only moved because git ignores the spec file. */
+export type Promoted = { readonly kind: "committed"; readonly commit: string } | { readonly kind: "ignored" };
+
+/** What the operator reads about a promotion that went through. */
+export function promotedText(config: Pick<ChainConfig, "specsDir" | "analystStagingDir">, id: string, promoted: Promoted): string {
+  const specName = analystFileName(config, "specs", id);
+  return promoted.kind === "committed"
+    ? `${id} promoted to ${specName} and committed as ${promoted.commit}`
+    : `${id} promoted to ${specName} without a commit: ${specName} is ignored by git`;
+}
+
 /**
  * Promotes the draft `id`: checks it (`checkPromotion`), moves it from the staging folder to the specs folder and
- * commits that file alone (`<ID>: add spec`). When the commit fails the spec goes back to the staging folder. The
- * caller holds the chain lock, so no item is between stage and commit, and the analyst lock. Returns the commit.
+ * commits that file alone (`<ID>: add spec`). When the commit fails the spec goes back to the staging folder. When git
+ * ignores the spec file (a specs folder kept out of the repository) it is moved without a commit. The caller holds
+ * the chain lock, so no item is between stage and commit, and the analyst lock.
  */
 export async function promoteDraft(
   fs: FileSystem,
@@ -291,17 +331,24 @@ export async function promoteDraft(
   root: string,
   config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
   id: string,
-): Promise<AnalystResult> {
+): Promise<AnalystResult<Promoted>> {
   const checked = await checkPromotion(fs, root, config, id);
   if (!checked.ok) return checked;
   const draftPath = join(root, analystFileName(config, "staging", id));
   const specName = analystFileName(config, "specs", id);
   const specPath = join(root, specName);
+  let ignored: boolean;
+  try {
+    ignored = await isIgnoredByGit(git, specName);
+  } catch (error) {
+    return failed(`${id} not promoted: ${error instanceof Error ? error.message : String(error)}`);
+  }
   await fs.mkdir(dirname(specPath));
   if (!(await fs.createExclusive(specPath, checked.value))) return failed(`${id} already exists as ${specName}: not promoted`);
   await fs.remove(draftPath);
+  if (ignored) return { ok: true, value: { kind: "ignored" } };
   const committed = await commitSingleFile(git, specName, promoteCommitMessage(id));
-  if (committed.ok) return { ok: true, value: committed.commit };
+  if (committed.ok) return { ok: true, value: { kind: "committed", commit: committed.commit } };
   try {
     await writeAtomic(fs, draftPath, checked.value);
     await fs.remove(specPath);
@@ -315,9 +362,28 @@ export async function promoteDraft(
 /** Folder of the promotions waiting for the chain: one `<ID>.json` file each. */
 export const promoteQueueDir = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain", "promote-queue");
 
+/** The queue file of the promotion of `id`. */
+const queuedPromotionPath = (paths: ChainPaths, id: string) => join(promoteQueueDir(paths), `${id}.json`);
+
 /** Records that the draft `id` is to be promoted by the chain between two batches. */
 export async function queuePromotion(fs: FileSystem, paths: ChainPaths, id: string, requestedAt: string): Promise<void> {
-  await writeAtomic(fs, join(promoteQueueDir(paths), `${id}.json`), `${JSON.stringify({ id, requestedAt })}\n`);
+  await writeAtomic(fs, queuedPromotionPath(paths, id), `${JSON.stringify({ id, requestedAt })}\n`);
+}
+
+/**
+ * Promotes the draft `id` now, no chain running (`promoteDraft`). On success a promotion of `id` still queued, left by
+ * a chain that stopped before draining it, is dropped: the chain would only refuse it as an existing id.
+ */
+export async function promoteNow(
+  fs: FileSystem,
+  git: GitExec,
+  paths: ChainPaths,
+  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  id: string,
+): Promise<AnalystResult<Promoted>> {
+  const result = await promoteDraft(fs, git, paths.root, config, id);
+  if (result.ok) await fs.remove(queuedPromotionPath(paths, id));
+  return result;
 }
 
 /** The ids waiting in the promotion queue, sorted. Temporary files of an atomic write are skipped. */
@@ -330,11 +396,11 @@ export async function queuedPromotions(fs: FileSystem, paths: ChainPaths): Promi
 }
 
 export type PromotionOutcome =
-  | { readonly id: string; readonly ok: true; readonly commit: string }
+  | { readonly id: string; readonly ok: true; readonly promoted: Promoted }
   | { readonly id: string; readonly ok: false; readonly error: string };
 
 /**
- * Applies the queued promotions, between two batches: each is checked again and committed alone (`promoteDraft`),
+ * Applies the queued promotions, between two batches: each is checked again and promoted (`promoteDraft`),
  * then leaves the queue whatever the outcome, so a refused one is reported once. The caller holds the chain lock.
  * While another analysis session holds the analyst lock nothing is applied: the queue waits for the next batch.
  */
@@ -352,11 +418,11 @@ export async function drainPromotionQueue(
       let outcome: PromotionOutcome;
       try {
         const result = await promoteDraft(fs, git, paths.root, config, id);
-        outcome = result.ok ? { id, ok: true, commit: result.value } : { id, ok: false, error: result.error };
+        outcome = result.ok ? { id, ok: true, promoted: result.value } : { id, ok: false, error: result.error };
       } catch (error) {
         outcome = { id, ok: false, error: error instanceof Error ? error.message : String(error) };
       }
-      await fs.remove(join(promoteQueueDir(paths), `${id}.json`));
+      await fs.remove(queuedPromotionPath(paths, id));
       outcomes.push(outcome);
     }
     return outcomes;

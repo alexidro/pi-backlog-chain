@@ -11,6 +11,7 @@ import {
   ensureCleanTree,
   failedBranchName,
   ignorePattern,
+  isIgnoredByGit,
   pathspec,
   porcelainStatus,
   readGitignoreGitState,
@@ -427,5 +428,24 @@ describe("commitSingleFile", () => {
 
     expect(await commitSingleFile(git, FILE, "A-01: add spec")).toEqual({ ok: false, error: `git add -- ${FILE} failed: paths are ignored` });
     expect(calls).toEqual([ADD]);
+  });
+});
+
+describe("isIgnoredByGit", () => {
+  const FILE = "docs/specs/A-01.md";
+
+  it("asks git check-ignore about the file: exit 0 is ignored, exit 1 is not", async () => {
+    const ignored = fakeGit();
+    expect(await isIgnoredByGit(ignored.git, FILE)).toBe(true);
+    expect(ignored.calls).toEqual([["check-ignore", "-q", "--", FILE]]);
+
+    const tracked = fakeGit(() => ({ code: 1 }));
+    expect(await isIgnoredByGit(tracked.git, FILE)).toBe(false);
+  });
+
+  it("throws when git cannot tell", async () => {
+    const { git } = fakeGit(() => ({ code: 128, stderr: "fatal: not a git repository" }));
+
+    await expect(isIgnoredByGit(git, FILE)).rejects.toThrow(`git check-ignore -q -- ${FILE} failed: fatal: not a git repository`);
   });
 });

@@ -6,6 +6,7 @@ import {
   analystLockPath,
   analystToolGate,
   analystWriteDirs,
+  checkAnalystWrite,
   checkAnalystWritePath,
   checkPromotion,
   drainPromotionQueue,
@@ -14,6 +15,8 @@ import {
   nodeRealPath,
   promoteCommitMessage,
   promoteDraft,
+  promotedText,
+  promoteNow,
   promoteQueueDir,
   queuePromotion,
   queuedPromotions,
@@ -25,6 +28,7 @@ import {
 } from "../src/analyst.ts";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import type { ChainPaths } from "../src/files.ts";
+import type { GitResult } from "../src/git.ts";
 import { fakeGit, memoryFs, stateWith } from "./helpers.ts";
 
 const ROOT = "/p";
@@ -177,6 +181,38 @@ describe("checkAnalystWritePath", () => {
 
   it("turns unicode spaces into plain spaces, as Pi's file tools do", async () => {
     expect(await check("docs/specs/My\u00A0spec.md")).toEqual({ ok: true, path: "/p/docs/specs/My spec.md" });
+  });
+});
+
+describe("checkAnalystWrite", () => {
+  const write = (input: unknown, state = stateWith({ "A-01": "in_progress", "B-01": "done" }), realpath: RealPath = PROJECT) =>
+    checkAnalystWrite(input, ROOT, CONFIG, state, realpath);
+
+  it("refuses the spec of an in_progress item, pointing to /backlog-chain-note", async () => {
+    const result = await write("docs/specs/A-01.md");
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain("docs/specs/A-01.md: A-01 is in progress in the chain");
+      expect(result.reason).toContain("/backlog-chain-note");
+    }
+  });
+
+  it("matches on the real path: .. forms and links to the running spec are refused", async () => {
+    expect((await write("docs/specs/sub/../A-01.md")).ok).toBe(false);
+    expect((await write("/p/docs/specs/A-01.md")).ok).toBe(false);
+    const linked = realpaths({ "/": "/", "/p": "/p", "/p/docs": "/p/docs", "/p/docs/specs": "/p/docs/specs", "/p/docs/specs/alias.md": "/p/docs/specs/A-01.md" });
+    expect((await write("docs/specs/alias.md", undefined, linked)).ok).toBe(false);
+  });
+
+  it("allows the specs of items not in progress, new specs, and the draft of an in_progress id", async () => {
+    expect(await write("docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+    expect(await write("docs/specs/C-01.md")).toEqual({ ok: true, path: "/p/docs/specs/C-01.md" });
+    expect(await write(".pi/chain/staging/A-01.md")).toEqual({ ok: true, path: "/p/.pi/chain/staging/A-01.md" });
+    expect(await write("docs/specs/A-01.md", stateWith({}))).toEqual({ ok: true, path: "/p/docs/specs/A-01.md" });
+  });
+
+  it("keeps the folder checks of checkAnalystWritePath", async () => {
+    expect(await write("src/index.ts")).toEqual(await check("src/index.ts"));
   });
 });
 
@@ -391,7 +427,15 @@ describe("withAnalystLock", () => {
 const DRAFT = "/p/.pi/chain/staging/A-01.md";
 const SPEC_PATH = "/p/docs/specs/A-01.md";
 const COMMIT_ARGS = ["commit", "-q", "--only", "-m", "A-01: add spec", "--", "docs/specs/A-01.md"];
-const headIs = (commit: string) => (args: readonly string[]) => (args[0] === "rev-parse" ? { stdout: `${commit}\n` } : undefined);
+const CHECK_IGNORE_ARGS = ["check-ignore", "-q", "--", "docs/specs/A-01.md"];
+type GitAnswer = (args: readonly string[]) => Partial<GitResult> | undefined;
+/** A repository where git ignores no spec file and HEAD is `commit`; `more` answers the other calls. */
+const repo =
+  (commit = "abc123", more: GitAnswer = () => undefined): GitAnswer =>
+  (args) =>
+    args[0] === "check-ignore" ? { code: 1 } : args[0] === "rev-parse" ? { stdout: `${commit}\n` } : more(args);
+/** A repository whose .gitignore covers the specs folder. */
+const ignoredSpecs: GitAnswer = (args) => (args[0] === "check-ignore" ? { code: 0 } : { code: 1, stderr: "unexpected git call" });
 
 describe("checkPromotion", () => {
   it("returns the text of a valid draft", async () => {
@@ -417,13 +461,36 @@ describe("checkPromotion", () => {
 describe("promoteDraft", () => {
   it("moves the draft into the specs folder and commits that file alone", async () => {
     const { fs, files } = memoryFs({ [DRAFT]: SPEC });
-    const { git, calls } = fakeGit(headIs("abc123"));
+    const { git, calls } = fakeGit(repo("abc123"));
 
-    expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({ ok: true, value: "abc123" });
+    expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({ ok: true, value: { kind: "committed", commit: "abc123" } });
     expect(files.get(SPEC_PATH)).toBe(SPEC);
     expect(files.has(DRAFT)).toBe(false);
-    expect(calls).toEqual([["add", "--", "docs/specs/A-01.md"], COMMIT_ARGS, ["rev-parse", "HEAD"]]);
+    expect(calls).toEqual([CHECK_IGNORE_ARGS, ["add", "--", "docs/specs/A-01.md"], COMMIT_ARGS, ["rev-parse", "HEAD"]]);
     expect(promoteCommitMessage("A-01")).toBe("A-01: add spec");
+  });
+
+  it("moves the draft without git add or commit when git ignores the spec file", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC });
+    const { git, calls } = fakeGit(ignoredSpecs);
+
+    expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({ ok: true, value: { kind: "ignored" } });
+    expect(files.get(SPEC_PATH)).toBe(SPEC);
+    expect(files.has(DRAFT)).toBe(false);
+    expect(calls).toEqual([CHECK_IGNORE_ARGS]);
+  });
+
+  it("touches nothing when git cannot tell whether the spec file is ignored", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC });
+    const { git, calls } = fakeGit(() => ({ code: 128, stderr: "fatal: not a git repository" }));
+
+    expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({
+      ok: false,
+      error: "A-01 not promoted: git check-ignore -q -- docs/specs/A-01.md failed: fatal: not a git repository",
+    });
+    expect(files.get(DRAFT)).toBe(SPEC);
+    expect(files.has(SPEC_PATH)).toBe(false);
+    expect(calls).toEqual([CHECK_IGNORE_ARGS]);
   });
 
   it("refuses an id that already exists and touches nothing", async () => {
@@ -438,7 +505,7 @@ describe("promoteDraft", () => {
 
   it("moves the spec back to the staging folder when the commit fails", async () => {
     const { fs, files } = memoryFs({ [DRAFT]: SPEC });
-    const { git } = fakeGit((args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined));
+    const { git } = fakeGit(repo("abc123", (args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined)));
 
     expect(await promoteDraft(fs, git, ROOT, CONFIG, "A-01")).toEqual({
       ok: false,
@@ -450,7 +517,7 @@ describe("promoteDraft", () => {
 
   it("says where the spec is left when it cannot be moved back", async () => {
     const { fs, files } = memoryFs({ [DRAFT]: SPEC }, { rename: DRAFT });
-    const { git } = fakeGit((args) => (args[0] === "add" ? { code: 1, stderr: "paths are ignored" } : undefined));
+    const { git } = fakeGit(repo("abc123", (args) => (args[0] === "add" ? { code: 1, stderr: "index locked" } : undefined)));
 
     const result = await promoteDraft(fs, git, ROOT, CONFIG, "A-01");
     expect(result.ok).toBe(false);
@@ -495,10 +562,10 @@ describe("drainPromotionQueue", () => {
       "/p/.pi/chain/promote-queue/B-01.json": "{}",
       "/p/.pi/chain/promote-queue/C-01.json": "{}",
     });
-    const { git } = fakeGit(headIs("abc123"));
+    const { git } = fakeGit(repo("abc123"));
 
     expect(await drainPromotionQueue(fs, git, PATHS, CONFIG, owner())).toEqual([
-      { id: "A-01", ok: true, commit: "abc123" },
+      { id: "A-01", ok: true, promoted: { kind: "committed", commit: "abc123" } },
       { id: "B-01", ok: false, error: "B-01 already exists as docs/specs/B-01.md: not promoted" },
       { id: "C-01", ok: false, error: "there is no draft .pi/chain/staging/C-01.md to promote" },
     ]);
@@ -523,12 +590,63 @@ describe("drainPromotionQueue", () => {
 
   it("removes a queued promotion whose commit failed, with the draft back in staging", async () => {
     const { fs, files } = memoryFs({ [DRAFT]: SPEC, "/p/.pi/chain/promote-queue/A-01.json": "{}" });
-    const { git } = fakeGit((args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined));
+    const { git } = fakeGit(repo("abc123", (args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined)));
 
     const [outcome] = await drainPromotionQueue(fs, git, PATHS, CONFIG, owner());
     expect(outcome?.ok).toBe(false);
     expect(files.get(DRAFT)).toBe(SPEC);
     expect(await queuedPromotions(fs, PATHS)).toEqual([]);
+  });
+
+  it("moves a queued draft without a commit when git ignores the specs folder", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC, "/p/.pi/chain/promote-queue/A-01.json": "{}" });
+    const { git, calls } = fakeGit(ignoredSpecs);
+
+    expect(await drainPromotionQueue(fs, git, PATHS, CONFIG, owner())).toEqual([{ id: "A-01", ok: true, promoted: { kind: "ignored" } }]);
+    expect(files.get(SPEC_PATH)).toBe(SPEC);
+    expect(calls).toEqual([CHECK_IGNORE_ARGS]);
+    expect(await queuedPromotions(fs, PATHS)).toEqual([]);
+  });
+});
+
+describe("promoteNow", () => {
+  it("drops a stale queued promotion of the same id after promoting, and keeps the others", async () => {
+    const { fs, files } = memoryFs({
+      [DRAFT]: SPEC,
+      "/p/.pi/chain/promote-queue/A-01.json": "{}",
+      "/p/.pi/chain/promote-queue/B-01.json": "{}",
+    });
+    const { git } = fakeGit(repo("abc123"));
+
+    expect(await promoteNow(fs, git, PATHS, CONFIG, "A-01")).toEqual({ ok: true, value: { kind: "committed", commit: "abc123" } });
+    expect(files.get(SPEC_PATH)).toBe(SPEC);
+    expect(await queuedPromotions(fs, PATHS)).toEqual(["B-01"]);
+  });
+
+  it("drops the stale queued promotion also when the spec is moved without a commit", async () => {
+    const { fs } = memoryFs({ [DRAFT]: SPEC, "/p/.pi/chain/promote-queue/A-01.json": "{}" });
+    const { git } = fakeGit(ignoredSpecs);
+
+    expect(await promoteNow(fs, git, PATHS, CONFIG, "A-01")).toEqual({ ok: true, value: { kind: "ignored" } });
+    expect(await queuedPromotions(fs, PATHS)).toEqual([]);
+  });
+
+  it("keeps the queued promotion when the promotion fails", async () => {
+    const { fs, files } = memoryFs({ [DRAFT]: SPEC, "/p/.pi/chain/promote-queue/A-01.json": "{}" });
+    const { git } = fakeGit(repo("abc123", (args) => (args[0] === "commit" ? { code: 1, stderr: "hook failed" } : undefined)));
+
+    expect((await promoteNow(fs, git, PATHS, CONFIG, "A-01")).ok).toBe(false);
+    expect(files.get(DRAFT)).toBe(SPEC);
+    expect(await queuedPromotions(fs, PATHS)).toEqual(["A-01"]);
+  });
+});
+
+describe("promotedText", () => {
+  it("names the commit, or says the spec was moved without one because git ignores it", () => {
+    expect(promotedText(CONFIG, "A-01", { kind: "committed", commit: "abc123" })).toBe("A-01 promoted to docs/specs/A-01.md and committed as abc123");
+    expect(promotedText(CONFIG, "A-01", { kind: "ignored" })).toBe(
+      "A-01 promoted to docs/specs/A-01.md without a commit: docs/specs/A-01.md is ignored by git",
+    );
   });
 });
 
