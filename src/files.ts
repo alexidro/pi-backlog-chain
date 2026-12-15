@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { resolveConfig, type ChainConfig, type ConfigResult } from "./config.ts";
 import { parseItem, type Item } from "./item.ts";
@@ -28,6 +29,7 @@ export interface NodeFsPromises {
   writeFile(path: string, data: string, options: "utf8" | { encoding: "utf8"; flag: "wx" }): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   mkdir(path: string, options: { recursive: true }): Promise<string | undefined>;
+  link(existingPath: string, newPath: string): Promise<void>;
   unlink(path: string): Promise<void>;
 }
 
@@ -74,8 +76,11 @@ const nullWhenMissing = async <T>(read: () => Promise<T>): Promise<T | null> => 
   }
 };
 
-/** Adapts `node:fs/promises`: a missing file or folder reads as null, every other error propagates. */
-export function nodeFileSystem(fsp: NodeFsPromises): FileSystem {
+/**
+ * Adapts `node:fs/promises`: a missing file or folder reads as null, every other error propagates.
+ * `uniqueSuffix` names the temporary file of `createExclusive`; it must differ across calls and processes.
+ */
+export function nodeFileSystem(fsp: NodeFsPromises, uniqueSuffix: () => string = randomUUID): FileSystem {
   return {
     readText: (path) => nullWhenMissing(() => fsp.readFile(path, "utf8")),
     listDir: (path) => nullWhenMissing(() => fsp.readdir(path)),
@@ -84,13 +89,19 @@ export function nodeFileSystem(fsp: NodeFsPromises): FileSystem {
     mkdir: async (path) => {
       await fsp.mkdir(path, { recursive: true });
     },
+    // The content is written to a temporary file first and hard-linked to `path`, so `path` is never
+    // visible empty or partial: a reader sees either no file or the complete text.
     createExclusive: async (path, text) => {
+      const tmpPath = join(dirname(path), `.${basename(path)}.${uniqueSuffix()}`);
       try {
-        await fsp.writeFile(path, text, { encoding: "utf8", flag: "wx" });
+        await fsp.writeFile(tmpPath, text, { encoding: "utf8", flag: "wx" });
+        await fsp.link(tmpPath, path);
         return true;
       } catch (error) {
         if (hasErrorCode(error, "EEXIST")) return false;
         throw error;
+      } finally {
+        await fsp.unlink(tmpPath).catch(() => {});
       }
     },
     remove: async (path) => {

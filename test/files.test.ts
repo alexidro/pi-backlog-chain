@@ -323,6 +323,7 @@ describe("nodeFileSystem", () => {
     writeFile: async () => {},
     rename: async () => {},
     mkdir: async () => undefined,
+    link: async () => {},
     unlink: async () => {},
     ...overrides,
   });
@@ -371,19 +372,69 @@ describe("nodeFileSystem", () => {
     ]);
   });
 
-  it("creates a file exclusively with the wx flag", async () => {
+  it("creates a file exclusively by writing a temporary file and linking it, then removes the temporary file", async () => {
     const calls: unknown[][] = [];
-    const fs = nodeFileSystem(fsp({ writeFile: async (...args) => void calls.push(args) }));
+    const fs = nodeFileSystem(
+      fsp({
+        writeFile: async (...args) => void calls.push(["writeFile", ...args]),
+        link: async (...args) => void calls.push(["link", ...args]),
+        unlink: async (...args) => void calls.push(["unlink", ...args]),
+      }),
+      () => "u1",
+    );
 
-    expect(await fs.createExclusive("/a", "x")).toBe(true);
-    expect(calls).toEqual([["/a", "x", { encoding: "utf8", flag: "wx" }]]);
+    expect(await fs.createExclusive("/d/lock", "x")).toBe(true);
+    expect(calls).toEqual([
+      ["writeFile", "/d/.lock.u1", "x", { encoding: "utf8", flag: "wx" }],
+      ["link", "/d/.lock.u1", "/d/lock"],
+      ["unlink", "/d/.lock.u1"],
+    ]);
   });
 
-  it("reports an existing file on exclusive create as false and propagates other errors", async () => {
-    expect(await nodeFileSystem(fsp({ writeFile: failing("EEXIST") })).createExclusive("/a", "x")).toBe(false);
-    await expect(nodeFileSystem(fsp({ writeFile: failing("EACCES") })).createExclusive("/a", "x")).rejects.toThrow(
-      "EACCES",
+  it("never writes the content to the target path itself", async () => {
+    const written: string[] = [];
+    const fs = nodeFileSystem(fsp({ writeFile: async (path) => void written.push(path) }), () => "u1");
+
+    await fs.createExclusive("/d/lock", "x");
+
+    expect(written).toEqual(["/d/.lock.u1"]);
+  });
+
+  it("uses a different temporary file for each exclusive create by default", async () => {
+    const written: string[] = [];
+    const fs = nodeFileSystem(fsp({ writeFile: async (path) => void written.push(path) }));
+
+    await fs.createExclusive("/d/lock", "x");
+    await fs.createExclusive("/d/lock", "x");
+
+    expect(new Set(written).size).toBe(2);
+  });
+
+  it("reports an existing file on exclusive create as false and removes the temporary file", async () => {
+    const removed: string[] = [];
+    const fs = nodeFileSystem(
+      fsp({ link: failing("EEXIST"), unlink: async (path) => void removed.push(path) }),
+      () => "u1",
     );
+
+    expect(await fs.createExclusive("/d/lock", "x")).toBe(false);
+    expect(removed).toEqual(["/d/.lock.u1"]);
+  });
+
+  it("propagates other errors on exclusive create and removes the temporary file", async () => {
+    for (const failure of [{ link: failing("EACCES") }, { writeFile: failing("EACCES") }]) {
+      const removed: string[] = [];
+      const fs = nodeFileSystem(fsp({ ...failure, unlink: async (path) => void removed.push(path) }), () => "u1");
+
+      await expect(fs.createExclusive("/d/lock", "x")).rejects.toThrow("EACCES");
+      expect(removed).toEqual(["/d/.lock.u1"]);
+    }
+  });
+
+  it("reports an existing target as false even when the temporary file cannot be removed", async () => {
+    const fs = nodeFileSystem(fsp({ link: failing("EEXIST"), unlink: failing("EACCES") }), () => "u1");
+
+    expect(await fs.createExclusive("/d/lock", "x")).toBe(false);
   });
 
   it("removes a file, reports a missing one as false and propagates other errors", async () => {
