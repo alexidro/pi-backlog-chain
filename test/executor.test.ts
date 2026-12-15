@@ -2,11 +2,16 @@ import { describe, expect, it } from "vitest";
 import directTemplate from "../templates/direct/direct.md?raw";
 import heavyTemplate from "../templates/direct/heavy.md?raw";
 import pipelineTemplate from "../templates/direct/pipeline.md?raw";
+import subagentsDirectTemplate from "../templates/pi-subagents/direct.md?raw";
+import subagentsHeavyTemplate from "../templates/pi-subagents/heavy.md?raw";
+import subagentsPipelineTemplate from "../templates/pi-subagents/pipeline.md?raw";
 import {
   batchMode,
   closingRules,
+  delegationRules,
   directExecutor,
   kickoffValues,
+  piSubagentsExecutor,
   previousAttempts,
   renderTemplate,
   resolveExecutor,
@@ -23,6 +28,14 @@ const SHIPPED_TEMPLATES: Readonly<Record<Mode, string>> = {
   heavy: heavyTemplate,
 };
 
+const SUBAGENTS_TEMPLATES: Readonly<Record<Mode, string>> = {
+  direct: subagentsDirectTemplate,
+  pipeline: subagentsPipelineTemplate,
+  heavy: subagentsHeavyTemplate,
+};
+
+const agents = { analyst: "my-scout", worker: "my-worker", reviewer: "my-reviewer" };
+
 const batch = [
   item("DOC-1", { mode: "direct", size: "S", area: "docs", priority: 1 }),
   item("DOC-2", { mode: "direct", size: "S", area: "docs", deps: ["DOC-0"], manualCheck: true }),
@@ -36,6 +49,7 @@ const input = (overrides: Partial<KickoffInput> = {}): KickoffInput => ({
   ]),
   specsDir: "docs/specs",
   testCommand: "npm test",
+  agents,
   template: "{{ITEM_IDS}}\n{{ITEMS}}\n{{SPECS}}\n{{TEST_COMMAND}}\n{{CLOSING_RULES}}",
   ...overrides,
 });
@@ -65,30 +79,29 @@ describe("batchMode", () => {
 });
 
 describe("resolveExecutor", () => {
-  it("falls back to direct for auto", () => {
-    expect(resolveExecutor("auto")).toEqual({ ok: true, adapter: directExecutor });
+  it("takes pi-subagents for auto when it is detected", () => {
+    expect(resolveExecutor("auto", true)).toEqual({ ok: true, adapter: piSubagentsExecutor });
   });
 
-  it("uses direct when forced", () => {
-    expect(resolveExecutor("direct")).toEqual({ ok: true, adapter: directExecutor });
+  it("falls back to direct for auto when pi-subagents is not detected", () => {
+    expect(resolveExecutor("auto", false)).toEqual({ ok: true, adapter: directExecutor });
   });
 
-  it("refuses pi-subagents, which has no adapter yet", () => {
-    expect(resolveExecutor("pi-subagents")).toEqual({
-      ok: false,
-      error: 'executor "pi-subagents" is not supported yet (available: direct)',
-    });
+  it("uses pi-subagents when forced and detected", () => {
+    expect(resolveExecutor("pi-subagents", true)).toEqual({ ok: true, adapter: piSubagentsExecutor });
   });
 
-  it("prefers the first available adapter for auto", () => {
-    const other: ExecutorAdapter = { ...directExecutor, name: "pi-subagents" };
+  it("refuses a forced pi-subagents that is not detected, telling the operator what to do", () => {
+    const choice = resolveExecutor("pi-subagents", false);
 
-    expect(resolveExecutor("auto", [other, directExecutor])).toEqual({ ok: true, adapter: other });
-    expect(resolveExecutor("direct", [other, directExecutor])).toEqual({ ok: true, adapter: directExecutor });
+    expect(choice.ok).toBe(false);
+    expect(choice).toMatchObject({ error: expect.stringContaining("pi-subagents was not detected") });
+    expect(choice).toMatchObject({ error: expect.stringContaining('set executor to "auto" or "direct"') });
   });
 
-  it("fails when nothing is available", () => {
-    expect(resolveExecutor("auto", [])).toEqual({ ok: false, error: 'executor "auto" is not supported yet (available: none)' });
+  it("uses direct when forced, even when pi-subagents is detected", () => {
+    expect(resolveExecutor("direct", true)).toEqual({ ok: true, adapter: directExecutor });
+    expect(resolveExecutor("direct", false)).toEqual({ ok: true, adapter: directExecutor });
   });
 });
 
@@ -155,6 +168,80 @@ describe("directExecutor", () => {
     const text = directExecutor.kickoff(input({ template: SHIPPED_TEMPLATES[mode] }));
 
     expect(text).toContain("</spec>\n\n## Closing rules");
+  });
+});
+
+describe("piSubagentsExecutor", () => {
+  it("has one template per item mode", () => {
+    expect(MODES.map((mode) => piSubagentsExecutor.templatePath(mode))).toEqual([
+      "pi-subagents/direct.md",
+      "pi-subagents/pipeline.md",
+      "pi-subagents/heavy.md",
+    ]);
+  });
+
+  it.each(MODES)("renders the shipped %s template with every value", (mode) => {
+    const text = piSubagentsExecutor.kickoff(input({ template: SUBAGENTS_TEMPLATES[mode] }));
+
+    expect(text).not.toMatch(/\{\{(?!TWO\}\})[A-Z_]+\}\}/);
+    expect(text).toContain(`How to work (mode: ${mode})`);
+    expect(text).toContain("# Chain batch: DOC-1, DOC-2");
+    expect(text).toContain("`npm test`");
+    expect(text).toContain(kickoffValues(input()).SPECS);
+    expect(text).toContain(delegationRules(agents, "npm test"));
+    expect(text).toContain(closingRules(batch));
+  });
+
+  it("names the configured worker agent in every mode and the analyst and reviewer where the mode uses them", () => {
+    const text = (mode: Mode) => piSubagentsExecutor.kickoff(input({ template: SUBAGENTS_TEMPLATES[mode] }));
+    const workflow = (mode: Mode) => text(mode).split("## Working with subagents")[0] as string;
+
+    for (const mode of MODES) expect(workflow(mode)).toContain("`my-worker`");
+    for (const mode of ["pipeline", "heavy"] as const) {
+      expect(workflow(mode)).toContain("`my-scout`");
+      expect(workflow(mode)).toContain("`my-reviewer`");
+    }
+    expect(workflow("direct")).not.toContain("`my-scout`");
+    expect(workflow("direct")).not.toContain("`my-reviewer`");
+  });
+
+  it.each(MODES)("puts the previous attempts of the shipped %s template between the specs and the rules", (mode) => {
+    const previous = new Map([
+      ["DOC-1", { status: "failed" as const, attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z", findings: ["typo left"] }],
+    ]);
+    const values = kickoffValues(input({ previous }));
+    const text = piSubagentsExecutor.kickoff(input({ template: SUBAGENTS_TEMPLATES[mode], previous }));
+
+    expect(text).toContain(`</spec>\n\n${values.PREVIOUS_ATTEMPTS}## Closing rules`);
+  });
+});
+
+describe("delegationRules", () => {
+  const rules = delegationRules(agents, "npm test");
+
+  it("names the agent of each role", () => {
+    expect(rules).toContain("the analyst is the agent `my-scout`, the worker is `my-worker` and the reviewer is `my-reviewer`");
+  });
+
+  it("tells the orchestrator to call subagents_enable first when subagent is not active, and to wait for the next request", () => {
+    expect(rules).toContain("When `subagent` is not among them, call `subagents_enable` first");
+    expect(rules).toContain("takes effect on your next request");
+  });
+
+  it("launches every child in the foreground with a fresh context, never a fork of the orchestrator", () => {
+    expect(rules).toContain('subagent({ agent: "<agent>", task: "<task text>", context: "fresh", async: false })');
+    expect(rules).toContain('Always pass `context: "fresh"`');
+  });
+
+  it("puts the chain constraints in the task text of the children and keeps chain_report for the orchestrator", () => {
+    expect(rules).toContain("Put these rules in the task text of every child that edits files: do not commit, stage or push");
+    expect(rules).toContain("run `npm test`");
+    expect(rules).toContain("do not call `chain_report`");
+    expect(rules).toContain("Only you call `chain_report`");
+  });
+
+  it("reports the item failed instead of implementing it when subagents cannot run", () => {
+    expect(rules).toContain("do not implement the item yourself: report it `failed`");
   });
 });
 

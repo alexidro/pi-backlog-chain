@@ -285,6 +285,26 @@ describe("answerQuestion", () => {
     expect(keyAt(CONFIG_QUESTIONNAIRE, answerQuestion(CONFIG_QUESTIONNAIRE, state, "direct (default)", context))).toBe("review.model");
   });
 
+  it("lists the discovered agents in the agent questions and still takes any name", () => {
+    const discovered = { ...context, agents: ["scout", "worker", "reviewer", "my-planner"] };
+    const state = stateAt("agents.analyst", configDraft(DEFAULT_CONFIG), discovered);
+
+    const prompt = promptFor(CONFIG_QUESTIONNAIRE, state, discovered);
+    expect(prompt).toMatchObject({ kind: "input" });
+    expect(prompt?.title).toContain("Available: scout, worker, reviewer, my-planner; or type another name");
+
+    const answered = answerQuestion(CONFIG_QUESTIONNAIRE, state, "something-else", discovered);
+    expect(answered.draft.agents).toEqual({ analyst: "something-else", worker: "worker", reviewer: "reviewer" });
+  });
+
+  it("shows no agent list when the executor reports no agents", () => {
+    for (const ctx of [context, { ...context, agents: [] }]) {
+      const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("agents.worker", configDraft(DEFAULT_CONFIG), ctx), ctx);
+
+      expect(prompt?.title).not.toContain("Available");
+    }
+  });
+
   it("asks only specsDir in the specs folder questionnaire", () => {
     const state = answerAll(SPECS_DIR_QUESTIONNAIRE, ["docs/backlog-specs"]);
 

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { DEFAULT_CONFIG } from "../../src/config.ts";
+import { DEFAULT_CONFIG, type Executor } from "../../src/config.ts";
 import { batchMode, resolveExecutor } from "../../src/executor.ts";
 import {
   NOT_INITIALIZED_MESSAGE,
@@ -76,6 +77,7 @@ import {
   type ReportVerification,
 } from "../../src/report.ts";
 import { selectBatch } from "../../src/selection.ts";
+import { detectSubagents, discoverAgents, type SubagentsDetection } from "../../src/subagents.ts";
 import {
   BACKLOG_FILE_CHOICES,
   BACKLOG_QUESTIONNAIRE,
@@ -329,9 +331,20 @@ function availableModels(ctx: ExtensionContext): string[] {
   return [...new Set(models.map((model) => `${model.provider}/${model.id}`))];
 }
 
-const questionContext = (ctx: ExtensionContext, valueLabel: QuestionContext["valueLabel"]): QuestionContext => ({
+/** What the setup needs besides the UI: `git`, and the agents the executor reports (none without pi-subagents). */
+interface SetupServices {
+  readonly git: GitExec;
+  discoverAgents(): Promise<readonly string[]>;
+}
+
+const questionContext = async (
+  ctx: ExtensionContext,
+  valueLabel: QuestionContext["valueLabel"],
+  services: SetupServices,
+): Promise<QuestionContext> => ({
   configDir: CONFIG_DIR_NAME,
   models: availableModels(ctx),
+  agents: await services.discoverAgents(),
   valueLabel,
 });
 
@@ -361,7 +374,8 @@ const setupCancelled = (ctx: ExtensionContext): SetupOutcome => {
  * The guided setup, in the operator's session: questions, existing specs check, summary and confirmation, then the
  * writes and the optional `.gitignore` commit through `git`. Needs a UI; runs no new session.
  */
-async function runSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<SetupOutcome> {
+async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): Promise<SetupOutcome> {
+  const { git } = services;
   try {
     const paths = chainPaths(ctx);
     if (await isInitialized(files, paths)) {
@@ -373,7 +387,7 @@ async function runSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<Set
     const shortcut = await ctx.ui.select("Set up backlog-chain in this project", [useDefaults, stepByStep, CANCEL]);
     if (shortcut !== useDefaults && shortcut !== stepByStep) return setupCancelled(ctx);
 
-    const context = questionContext(ctx, "default");
+    const context = await questionContext(ctx, "default", services);
     let draft = configDraft(DEFAULT_CONFIG);
     if (shortcut === stepByStep) {
       const answered = await askQuestions(ctx, CONFIG_QUESTIONNAIRE, draft, context);
@@ -469,9 +483,9 @@ async function runSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<Set
 }
 
 /** Offers the setup in a project that is not initialized; `not_initialized` when the operator cancels it. */
-async function offerSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<SetupOutcome> {
+async function offerSetup(ctx: ExtensionCommandContext, services: SetupServices): Promise<SetupOutcome> {
   const choice = await ctx.ui.select("This project is not initialized for backlog-chain.", [RUN_SETUP, CANCEL]);
-  return choice === RUN_SETUP ? runSetup(ctx, git) : "not_initialized";
+  return choice === RUN_SETUP ? runSetup(ctx, services) : "not_initialized";
 }
 
 /**
@@ -481,7 +495,7 @@ async function offerSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<S
  */
 async function requireInitialized(
   ctx: ExtensionCommandContext,
-  git: GitExec,
+  services: SetupServices,
   dispatchedByChain: boolean,
   stopChain: () => void,
 ): Promise<boolean> {
@@ -499,7 +513,7 @@ async function requireInitialized(
       report(ctx, { level: "warning", message: NOT_INITIALIZED_MESSAGE });
       return false;
     case "offer_setup": {
-      const outcome = await offerSetup(ctx, git);
+      const outcome = await offerSetup(ctx, services);
       // A batch needs a clean working tree: stop now with the reason instead of failing at the first batch.
       if (outcome === "gitignore_uncommitted") report(ctx, { level: "warning", message: GITIGNORE_UNCOMMITTED_MESSAGE });
       return outcome === "initialized";
@@ -511,12 +525,12 @@ async function requireInitialized(
  * `/backlog-chain-config`: the setup questions from the current values, then an atomic rewrite of `chain.json`. A
  * project that is not initialized is offered the setup instead. Needs a UI.
  */
-async function runConfig(ctx: ExtensionCommandContext, git: GitExec): Promise<void> {
+async function runConfig(ctx: ExtensionCommandContext, services: SetupServices): Promise<void> {
   const paths = chainPaths(ctx);
   try {
     const loaded = await loadConfig(files, paths);
     if (loaded.kind === "not_initialized") {
-      await offerSetup(ctx, git);
+      await offerSetup(ctx, services);
       return;
     }
     if (loaded.kind === "config_error") {
@@ -527,7 +541,7 @@ async function runConfig(ctx: ExtensionCommandContext, git: GitExec): Promise<vo
       return;
     }
     const unchanged = () => report(ctx, { level: "info", message: `Settings not changed: ${configFileName(paths)} left as it is` });
-    const context = questionContext(ctx, "current");
+    const context = await questionContext(ctx, "current", services);
     const draft = await askQuestions(ctx, CONFIG_QUESTIONNAIRE, configDraft(loaded.config), context);
     if (!draft) return unchanged();
     const config = configFromDraft(draft, CONFIG_DIR_NAME);
@@ -579,6 +593,8 @@ export default function (pi: ExtensionAPI) {
    * apart from one typed by hand; it also keeps a second wake-up from dispatching another.
    */
   let nextDispatched = false;
+  /** Whether pi-subagents is there, found at `session_start` of a batch session; verification reads it. */
+  let batchSubagents: SubagentsDetection | undefined;
 
   /** Moves the cycle; a stopped chain stops listening. */
   const applyEvent = (event: ListeningEvent) => {
@@ -679,6 +695,28 @@ export default function (pi: ExtensionAPI) {
     (args) =>
       pi.exec("git", [...args], { cwd, timeout: args[0] === "commit" ? TEST_TIMEOUT_MS : GIT_TIMEOUT_MS });
 
+  /** Pings pi-subagents on this session's event bus and checks the registered tools (see `detectSubagents`). */
+  const detectSubagentsNow = () =>
+    detectSubagents({
+      bus: pi.events,
+      newRequestId: randomUUID,
+      timers: realTimers,
+      toolNames: () => pi.getAllTools().map((tool) => tool.name),
+    });
+
+  /** Whether the executor can be pi-subagents: a configured `direct` never needs the ping. */
+  const subagentsDetectedFor = async (configured: Executor) =>
+    configured === "direct" ? false : (await detectSubagentsNow()).detected;
+
+  const setupServices = (ctx: ExtensionContext): SetupServices => ({
+    git: gitIn(ctx.cwd),
+    // pi-subagents reports no agent list over its RPC: the agents come from the folders it reads, next to its builtins.
+    discoverAgents: async () =>
+      (await detectSubagentsNow()).detected
+        ? discoverAgents(files, { userDir: join(getAgentDir(), "agents"), projectDir: join(ctx.cwd, CONFIG_DIR_NAME, "agents") })
+        : [],
+  });
+
   const excludedPaths = (chain: LoadedChain, paths: ChainPaths) => chainOwnedPaths(chain.config, paths.configDir);
 
   /**
@@ -694,7 +732,9 @@ export default function (pi: ExtensionAPI) {
     signal: AbortSignal | undefined,
   ) => {
     const { config } = chain;
-    const executor = resolveExecutor(config.executor);
+    // Found when this batch session started; a session reopened without it asks again.
+    const detected = config.executor === "direct" ? false : (batchSubagents ??= await detectSubagentsNow()).detected;
+    const executor = resolveExecutor(config.executor, detected);
     const policy = reviewPolicy(config.review, executor.ok ? executor.adapter.name : "direct");
     if (policy.warning) report(ctx, { level: "warning", message: policy.warning });
     const verificationFile = (name: string) => join(paths.root, verificationDir(paths), `${params.item}-${attempt}-${name}`);
@@ -904,7 +944,7 @@ export default function (pi: ExtensionAPI) {
     // files after its last report, or the operator's own work) and would end up in the next item's commit.
     await ensureCleanTree(gitIn(ctx.cwd), excludedPaths(chain, paths));
 
-    const executor = resolveExecutor(chain.config.executor);
+    const executor = resolveExecutor(chain.config.executor, await subagentsDetectedFor(chain.config.executor));
     if (!executor.ok) {
       stopChain(ctx, executor.error);
       return undefined;
@@ -919,6 +959,7 @@ export default function (pi: ExtensionAPI) {
       specs: await readSpecTexts(files, paths, chain.config.specsDir, ids),
       specsDir: chain.config.specsDir,
       testCommand: chain.config.testCommand,
+      agents: chain.config.agents,
       template,
       previous: new Map(ids.flatMap((id) => (chain.state.items[id] ? [[id, chain.state.items[id]] as const] : []))),
     });
@@ -1045,7 +1086,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     // A setup run from the dialog happens here, in this session: the command goes on with the same, still fresh, ctx.
-    if (!(await requireInitialized(ctx, gitIn(ctx.cwd), dispatchedByChain, () => stopNotInitialized(ctx)))) return;
+    if (!(await requireInitialized(ctx, setupServices(ctx), dispatchedByChain, () => stopNotInitialized(ctx)))) return;
     stopReason = undefined;
     cycleRunning = true;
     try {
@@ -1076,7 +1117,7 @@ export default function (pi: ExtensionAPI) {
         report(ctx, { level: "warning", message: `${SETUP_COMMAND} needs the interactive TUI: nothing written` });
         return;
       }
-      await runSetup(ctx, gitIn(ctx.cwd));
+      await runSetup(ctx, setupServices(ctx));
     },
   });
 
@@ -1094,12 +1135,13 @@ export default function (pi: ExtensionAPI) {
         report(ctx, { level: "warning", message });
         return;
       }
-      await runConfig(ctx, gitIn(ctx.cwd));
+      await runConfig(ctx, setupServices(ctx));
     },
   });
 
   pi.on("session_start", async (event, ctx) => {
     marker = readMarker(ctx.sessionManager.getEntries());
+    batchSubagents = undefined;
     const live = isLiveBatchSession(event.reason);
     leftoverSessionMarker = live ? marker : undefined;
     chainActive = false;
@@ -1129,6 +1171,13 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     registerChainReport(marker.items);
+    // The executor of the batch: a configured `direct` never needs the ping. A forced pi-subagents that is missing
+    // here was already refused before the session opened, so this only reports a session reopened without it.
+    if (chain.config.executor !== "direct") {
+      batchSubagents = await detectSubagentsNow();
+      const executor = resolveExecutor(chain.config.executor, batchSubagents.detected);
+      if (!executor.ok) report(ctx, { level: "error", message: executor.error });
+    }
     // A live batch session goes on with the chain; one reopened (`pi -c`, /resume, /fork) keeps its tool and grey
     // status but stays out of the chain until /backlog-chain-start.
     chainActive = live;

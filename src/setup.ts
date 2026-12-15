@@ -36,6 +36,8 @@ export interface QuestionContext {
   readonly configDir: string;
   /** Models offered for `review.model`, as `provider/id`. */
   readonly models: readonly string[];
+  /** Agents the executor reports for the `agents` questions; none when it reports none. */
+  readonly agents?: readonly string[];
   /** How the value already in place is labelled: `default` in the setup, `current` in /backlog-chain-config. */
   readonly valueLabel: "default" | "current";
 }
@@ -48,6 +50,8 @@ export interface Question {
   readonly kind: AnswerKind;
   /** Shown for an unset optional field. */
   readonly unsetLabel?: string;
+  /** Values offered next to the free text input, listed in the prompt; none when empty. */
+  readonly suggestions?: (context: QuestionContext) => readonly string[];
   /** Options of a `choice` question. */
   readonly choices?: (context: QuestionContext) => readonly Choice[];
   /** False when the question does not apply to the answers given so far: it is skipped. */
@@ -96,6 +100,7 @@ const REVIEW = "Final review";
 const RETRIES = "Watcher and retries";
 
 const notDirect = (draft: Draft) => getAt(draft, "executor") !== "direct";
+const discoveredAgents = (context: QuestionContext) => context.agents ?? [];
 const plainChoices = (values: readonly string[]) => () => values.map((value) => ({ label: value, value }));
 
 /** One question per option of `.pi/chain.json`, grouped by topic. */
@@ -115,9 +120,30 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     unsetLabel: "none",
   },
   { key: "executor", topic: EXECUTION, text: "Execution backend", kind: "choice", choices: plainChoices(EXECUTORS) },
-  { key: "agents.analyst", topic: EXECUTION, text: "Agent for the analyst role", kind: "text", applies: notDirect },
-  { key: "agents.worker", topic: EXECUTION, text: "Agent for the worker role", kind: "text", applies: notDirect },
-  { key: "agents.reviewer", topic: EXECUTION, text: "Agent for the reviewer role", kind: "text", applies: notDirect },
+  {
+    key: "agents.analyst",
+    topic: EXECUTION,
+    text: "Agent for the analyst role",
+    kind: "text",
+    suggestions: discoveredAgents,
+    applies: notDirect,
+  },
+  {
+    key: "agents.worker",
+    topic: EXECUTION,
+    text: "Agent for the worker role",
+    kind: "text",
+    suggestions: discoveredAgents,
+    applies: notDirect,
+  },
+  {
+    key: "agents.reviewer",
+    topic: EXECUTION,
+    text: "Agent for the reviewer role",
+    kind: "text",
+    suggestions: discoveredAgents,
+    applies: notDirect,
+  },
   {
     key: "review.enabled",
     topic: REVIEW,
@@ -283,7 +309,12 @@ export function promptFor(
     return { kind: "select", title: `${heading}${error}`, options: selectOptions(question, current, context) };
   }
   const shown = formatValue(question, current, context);
-  return { kind: "input", title: `${heading}\n${capitalize(context.valueLabel)}: ${shown} (press Enter to keep it)${error}` };
+  const suggestions = question.suggestions?.(context) ?? [];
+  const offered = suggestions.length > 0 ? `\nAvailable: ${suggestions.join(", ")}; or type another name` : "";
+  return {
+    kind: "input",
+    title: `${heading}${offered}\n${capitalize(context.valueLabel)}: ${shown} (press Enter to keep it)${error}`,
+  };
 }
 
 const capitalize = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;

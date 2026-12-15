@@ -1,4 +1,4 @@
-import type { Executor } from "./config.ts";
+import type { AgentRoles, Executor } from "./config.ts";
 import type { Item, Mode } from "./item.ts";
 import type { ItemState } from "./state.ts";
 
@@ -10,6 +10,8 @@ export interface KickoffInput {
   /** Specs folder relative to the project root, as configured. */
   readonly specsDir: string;
   readonly testCommand: string;
+  /** Agent of each role, from `agents` in the config; only executors that delegate to agents use it. */
+  readonly agents: AgentRoles;
   /** Text of the template at `templatePath(batchMode(batch))`. */
   readonly template: string;
   /** State entries of the batch items before the batch started, by item id; used for the previous attempts. */
@@ -128,6 +130,27 @@ export function closingRules(batch: readonly Item[]): string {
   ].join("\n");
 }
 
+/**
+ * How the orchestrator of the `pi-subagents` executor delegates: activating the `subagent` tool, launching a child
+ * with a self-contained task, and what it does when children cannot run.
+ */
+export function delegationRules(agents: AgentRoles, testCommand: string): string {
+  return [
+    "## Working with subagents",
+    "",
+    "You are the orchestrator of this batch. The code is written and reviewed by subagents (children); you plan, delegate, check what they return and report.",
+    "",
+    `- Roles: the analyst is the agent ${code(agents.analyst)}, the worker is ${code(agents.worker)} and the reviewer is ${code(agents.reviewer)}.`,
+    `- Before the first delegation, check your active tools. When ${code("subagent")} is not among them, call ${code("subagents_enable")} first (no arguments). It takes effect on your next request, so call ${code("subagent")} only after that, not in the same step. When ${code("subagent")} is already active, skip this.`,
+    `- Launch each child in the foreground and wait for its result before the next step: ${code('subagent({ agent: "<agent>", task: "<task text>", context: "fresh", async: false })')}. Always pass ${code('context: "fresh"')}: without it pi-subagents falls back to a default that may fork this conversation into the child. Do not run two children that edit files at the same time: they share one working tree.`,
+    "- A child starts with an empty context (fresh, not a fork of this conversation) and knows nothing about this chain. Its task text must stand on its own: the item id and the path of its spec (or the part of the spec it needs), what you want back, and the findings of the earlier steps when it continues them.",
+    `- Put these rules in the task text of every child that edits files: do not commit, stage or push; leave the changes in the working tree; run ${code(testCommand)} and fix what you break; work only on the item named in the task and do not edit specs; do not call ${code("chain_report")}.`,
+    "- What a child returns is a claim, not proof. Read its answer and look at the working tree (`git status`, `git diff`) before relying on it.",
+    `- Only you call ${code("chain_report")}, once per item, after the children are done.`,
+    `- When ${code("subagents_enable")} or ${code("subagent")} is not available, or a child cannot be started after one retry, do not implement the item yourself: report it ${code("failed")} and explain the cause in ${code("summary")}.`,
+  ].join("\n");
+}
+
 /** Placeholder values shared by every executor's templates. */
 export function kickoffValues(input: KickoffInput): Record<string, string> {
   return {
@@ -137,6 +160,10 @@ export function kickoffValues(input: KickoffInput): Record<string, string> {
     PREVIOUS_ATTEMPTS: previousAttempts(input),
     TEST_COMMAND: input.testCommand,
     CLOSING_RULES: closingRules(input.batch),
+    ANALYST_AGENT: input.agents.analyst,
+    WORKER_AGENT: input.agents.worker,
+    REVIEWER_AGENT: input.agents.reviewer,
+    DELEGATION_RULES: delegationRules(input.agents, input.testCommand),
   };
 }
 
@@ -147,16 +174,24 @@ export const directExecutor: ExecutorAdapter = {
   kickoff: (input) => renderTemplate(input.template, kickoffValues(input)),
 };
 
+/** The chain session orchestrates: analyst, worker and reviewer run as children of pi-subagents. */
+export const piSubagentsExecutor: ExecutorAdapter = {
+  name: "pi-subagents",
+  templatePath: (mode) => `pi-subagents/${mode}.md`,
+  kickoff: (input) => renderTemplate(input.template, kickoffValues(input)),
+};
+
 /**
- * Picks the executor for the configured `executor` among the available adapters, in order of preference.
- * `auto` takes the first available one; a forced executor must be available.
+ * Picks the executor for the configured `executor`. `auto` takes `pi-subagents` when it was detected and `direct`
+ * otherwise; a forced `pi-subagents` that was not detected is an error for the operator, never a silent fallback.
  */
-export function resolveExecutor(
-  configured: Executor,
-  available: readonly ExecutorAdapter[] = [directExecutor],
-): ExecutorChoice {
-  const adapter = configured === "auto" ? available[0] : available.find((candidate) => candidate.name === configured);
-  if (adapter) return { ok: true, adapter };
-  const names = available.map((candidate) => candidate.name).join(", ") || "none";
-  return { ok: false, error: `executor "${configured}" is not supported yet (available: ${names})` };
+export function resolveExecutor(configured: Executor, subagentsDetected: boolean): ExecutorChoice {
+  if (configured === "direct") return { ok: true, adapter: directExecutor };
+  if (subagentsDetected) return { ok: true, adapter: piSubagentsExecutor };
+  if (configured === "auto") return { ok: true, adapter: directExecutor };
+  return {
+    ok: false,
+    error:
+      'executor "pi-subagents" is configured but pi-subagents was not detected in this Pi session: install it (pi install npm:pi-subagents), or set executor to "auto" or "direct"',
+  };
 }

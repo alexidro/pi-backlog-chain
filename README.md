@@ -28,7 +28,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | `direct` executor | Done |
 | Interactive setup, `/backlog-chain-setup` and `/backlog-chain-config`, global settings file | Done |
 | Verification by the extension (tests, final reviewer) and one commit per item | Done |
-| `pi-subagents` executor | Planned |
+| `pi-subagents` executor (detected over its event-bus RPC) | Done |
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Planned |
 | Listening mode and lock | Done |
 | Control commands (stop, freeze, thaw, note) | Planned |
@@ -85,7 +85,7 @@ A project without `.pi/chain.json` is not initialized, and every command except 
 `/backlog-chain-setup` needs the interactive TUI (without it, nothing is written). In order:
 
 1. A project that already has `.pi/chain.json` is pointed to `/backlog-chain-config`.
-2. "Use defaults", "Configure step by step" or "Cancel". Step by step asks one question per option, grouped by topic, with the default shown; an empty answer keeps it and an invalid answer repeats the question with the error. `review.model` offers the models available in Pi plus "same as the session"; `agents` is free text; `agents` and `review.enabled` are skipped with the `direct` executor.
+2. "Use defaults", "Configure step by step" or "Cancel". Step by step asks one question per option, grouped by topic, with the default shown; an empty answer keeps it and an invalid answer repeats the question with the error. `review.model` offers the models available in Pi plus "same as the session"; `agents` lists the agents found (pi-subagents builtins and user or project agents) and accepts any other name; `agents` and `review.enabled` are skipped with the `direct` executor.
 3. If `~/.pi/agent/chain.json` is missing, the weekly quota reset is asked once (it can be skipped).
 4. If `specsDir` already holds spec files, a summary shows how many have backlog-chain metadata, how many have none (they would all be treated as ready work, even if already done) and how many are invalid. Choices: use another folder, use this folder and mark the existing files as done (recorded in `.pi/chain/state.json` as "existing at setup"; files whose name is not a valid id cannot be recorded and the summary says how many), use it as is, or cancel. Your files are never modified. Specs kept in other folders are neither used nor converted.
 5. If the `backlog` path names an existing file that the chain did not generate, you choose another path or cancel: such a file is never overwritten.
@@ -113,7 +113,7 @@ With no ready item the chain does not stop: it goes to [listening mode](#listeni
 - **Pausing:** pressing Escape aborts the run and pauses the chain without failing the items. To resume, either write to the agent in the same session, without leaving it (a `/reload` is fine; for example "continue"): when that run ends, the batch is closed as usual and the chain goes on. Or run `/backlog-chain-start`: the unreported items of the paused batch are closed as failed attempts ("batch closed by /backlog-chain-start before the item was reported") and the next batch starts. While a run is going, `/backlog-chain-start` and `/backlog-chain-next` are refused with a warning.
 - **After a crash:** if Pi stops while items are `in_progress`, the next time `pi` starts in the project it warns that the chain was interrupted and pre-fills the editor with `/backlog-chain-start`; press Enter to resume. The chain never restarts by itself. Those items are closed as failed attempts ("interrupted: the chain stopped before the item was reported").
 - **Reopened chain sessions:** a chain session reopened with `pi -c`, `/resume` or `/fork` keeps the title, the grey status and `chain_report`, but writing to the agent there does not continue the chain; run `/backlog-chain-start` to resume. Its leftover items are closed as interrupted.
-- **Executor:** only `direct` is available: the chain session implements the items itself. `executor: "auto"` uses it; `"pi-subagents"` stops the chain with an error until that executor is supported.
+- **Executor:** `direct` makes the chain session implement the items itself. `pi-subagents` (optional, never bundled) makes it an orchestrator that runs an analyst, a worker and a reviewer as children, using the agents named in `agents`; for `direct` mode items only a worker runs. Before each batch the chain sends a `ping` over pi-subagents' event bus (`subagents:rpc:v1:request`, one-second timeout), with the registered tools as a fallback signal. `executor: "auto"` uses `pi-subagents` when detected and `direct` otherwise; a forced `"pi-subagents"` that is not detected stops the chain with an error. The kickoff tells the orchestrator to call `subagents_enable` first when `subagent` is not active, to run children in the foreground with a fresh context and to put the chain rules in each child's task text.
 - **Not yet:** retries are not implemented: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
 
 ### Listening mode
