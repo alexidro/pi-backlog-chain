@@ -31,7 +31,7 @@ export const chainReport = (id: string, overrides: Partial<Omit<ChainReport, "it
 
 /** One operation recorded by `memoryFs`, to assert write order. */
 export type FsOp =
-  | { readonly op: "write" | "mkdir"; readonly path: string }
+  | { readonly op: "write" | "mkdir" | "create" | "remove"; readonly path: string }
   | { readonly op: "rename"; readonly from: string; readonly to: string };
 
 /**
@@ -78,6 +78,17 @@ export function memoryFs(
     mkdir: async (path) => {
       ops.push({ op: "mkdir", path });
       for (let dir = path; dir !== "/"; dir = parentOf(dir)) dirs.add(dir);
+    },
+    createExclusive: async (path, text) => {
+      ops.push({ op: "create", path });
+      if (files.has(path)) return false;
+      if (!dirExists(parentOf(path))) throw missing(path);
+      files.set(path, text);
+      return true;
+    },
+    remove: async (path) => {
+      ops.push({ op: "remove", path });
+      return files.delete(path);
     },
   };
   return { fs, files, ops };

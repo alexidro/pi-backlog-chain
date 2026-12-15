@@ -15,15 +15,20 @@ export interface FileSystem {
   rename(from: string, to: string): Promise<void>;
   /** Creates the directory and any missing parents. */
   mkdir(path: string): Promise<void>;
+  /** Creates the file only if nothing exists at `path`. Returns false when it already exists; other errors throw. */
+  createExclusive(path: string, text: string): Promise<boolean>;
+  /** Removes the file. Returns false when it was already missing; other errors throw. */
+  remove(path: string): Promise<boolean>;
 }
 
 /** The subset of `node:fs/promises` used by `nodeFileSystem`. */
 export interface NodeFsPromises {
   readFile(path: string, encoding: "utf8"): Promise<string>;
   readdir(path: string): Promise<string[]>;
-  writeFile(path: string, data: string, encoding: "utf8"): Promise<void>;
+  writeFile(path: string, data: string, options: "utf8" | { encoding: "utf8"; flag: "wx" }): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   mkdir(path: string, options: { recursive: true }): Promise<string | undefined>;
+  unlink(path: string): Promise<void>;
 }
 
 /** Where the chain files live: `root` is the project folder, `configDir` its Pi folder name (`.pi`). */
@@ -57,7 +62,7 @@ export interface PrepareResult {
   readonly notices: readonly Notice[];
 }
 
-const hasErrorCode = (error: unknown, code: string): boolean =>
+export const hasErrorCode = (error: unknown, code: string): boolean =>
   typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
 
 const nullWhenMissing = async <T>(read: () => Promise<T>): Promise<T | null> => {
@@ -79,11 +84,29 @@ export function nodeFileSystem(fsp: NodeFsPromises): FileSystem {
     mkdir: async (path) => {
       await fsp.mkdir(path, { recursive: true });
     },
+    createExclusive: async (path, text) => {
+      try {
+        await fsp.writeFile(path, text, { encoding: "utf8", flag: "wx" });
+        return true;
+      } catch (error) {
+        if (hasErrorCode(error, "EEXIST")) return false;
+        throw error;
+      }
+    },
+    remove: async (path) => {
+      const removed = await nullWhenMissing(async () => {
+        await fsp.unlink(path);
+        return true;
+      });
+      return removed ?? false;
+    },
   };
 }
 
 const configPath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain.json");
 const statePath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain", "state.json");
+/** The shared lock file; its location is fixed, like `state.json`. */
+export const lockPath = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain", "lock");
 
 /** Display names of the chain files, relative to the project root. */
 export const configFileName = (paths: ChainPaths) => posix.join(paths.configDir, "chain.json");

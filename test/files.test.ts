@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import {
   loadChain,
+  lockPath,
   nodeFileSystem,
   prepareChain,
   readSpecTexts,
@@ -322,6 +323,7 @@ describe("nodeFileSystem", () => {
     writeFile: async () => {},
     rename: async () => {},
     mkdir: async () => undefined,
+    unlink: async () => {},
     ...overrides,
   });
 
@@ -367,5 +369,36 @@ describe("nodeFileSystem", () => {
       ["rename", "/a", "/b"],
       ["mkdir", "/d", { recursive: true }],
     ]);
+  });
+
+  it("creates a file exclusively with the wx flag", async () => {
+    const calls: unknown[][] = [];
+    const fs = nodeFileSystem(fsp({ writeFile: async (...args) => void calls.push(args) }));
+
+    expect(await fs.createExclusive("/a", "x")).toBe(true);
+    expect(calls).toEqual([["/a", "x", { encoding: "utf8", flag: "wx" }]]);
+  });
+
+  it("reports an existing file on exclusive create as false and propagates other errors", async () => {
+    expect(await nodeFileSystem(fsp({ writeFile: failing("EEXIST") })).createExclusive("/a", "x")).toBe(false);
+    await expect(nodeFileSystem(fsp({ writeFile: failing("EACCES") })).createExclusive("/a", "x")).rejects.toThrow(
+      "EACCES",
+    );
+  });
+
+  it("removes a file, reports a missing one as false and propagates other errors", async () => {
+    const removed: string[] = [];
+    const fs = nodeFileSystem(fsp({ unlink: async (path) => void removed.push(path) }));
+
+    expect(await fs.remove("/a")).toBe(true);
+    expect(removed).toEqual(["/a"]);
+    expect(await nodeFileSystem(fsp({ unlink: failing("ENOENT") })).remove("/a")).toBe(false);
+    await expect(nodeFileSystem(fsp({ unlink: failing("EACCES") })).remove("/a")).rejects.toThrow("EACCES");
+  });
+});
+
+describe("lockPath", () => {
+  it("is the fixed lock file in the chain folder", () => {
+    expect(lockPath(paths)).toBe("/project/.pi/chain/lock");
   });
 });
