@@ -107,11 +107,12 @@ The extension never trusts the session's word. Inside `chain_report`, for every 
 
 The same save-and-restore runs for items reported `failed` or `blocked_decision` and for items closed without a report. If the changes cannot be saved, the tree is left untouched, the item stays `in_progress` and the chain stops.
 
+- **After the commit:** the tree must be clean. If files are left that Git does not ignore (coverage, snapshots, caches written by the tests, or files changed by a commit hook), the item stays accepted but the chain stops and lists them; add generated files to `.gitignore`. If the state cannot be written after a commit, the chain stops and names the commit so you can reconcile `state.json` before `/backlog-chain-start` (which would otherwise close the item as interrupted). A failed `backlog.md` write after the state is saved is only a warning.
 - **Review setting:** `review.enabled: false` is honored only with the `pi-subagents` executor. With `direct` (including `auto` falling back to it) the review stays on and a warning is shown.
 - **Git is required:** the project must be a git repository with at least one commit. Before each batch the working tree must have no uncommitted changes outside the chain's files; otherwise the chain stops and asks you to commit or stash them.
 - **Chain files:** `.pi/chain.json`, `.pi/chain/`, the `backlog`, `logsDir` and `analystStagingDir` paths are never committed, saved or deleted by the chain. Commit `.pi/chain.json` yourself. Ignored files are neither saved nor deleted.
 - **Timeouts:** tests and reviewer 30 minutes each (also the `git commit`, for hooks), other git commands 2 minutes.
-- **Limits:** files the tests create without ignoring them end up in the next item's diff, and an agent that commits by itself despite the instructions hides its commit from the diff.
+- **Limits:** an agent that commits by itself despite the instructions hides its commit from the diff.
 
 ### Item specs
 

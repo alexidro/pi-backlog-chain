@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import {
   chainOwnedPaths,
+  changedFiles,
   checkRepository,
   commitMessage,
   commitStaged,
@@ -100,6 +101,27 @@ describe("checkRepository", () => {
     const { git } = fakeGit((args) => (args[1] === "--is-inside-work-tree" ? { stdout: "true\n" } : { code: 1 }));
 
     await expect(checkRepository(git)).rejects.toThrow("the git repository has no commits yet");
+  });
+});
+
+describe("changedFiles", () => {
+  it("lists the porcelain status lines outside the chain files", async () => {
+    const { git, calls } = fakeGit(() => ({ stdout: "?? coverage/index.html\n M snapshot.json\n" }));
+
+    expect(await changedFiles(git, EXCLUDED)).toEqual(["?? coverage/index.html", "M snapshot.json"]);
+    expect(calls).toEqual([["status", "--porcelain", "--untracked-files=all", ...SPEC]]);
+  });
+
+  it("is empty for a clean tree", async () => {
+    const { git } = fakeGit();
+
+    expect(await changedFiles(git, EXCLUDED)).toEqual([]);
+  });
+
+  it("throws when git status fails", async () => {
+    const { git } = fakeGit(() => ({ code: 128, stderr: "fatal: index file corrupt" }));
+
+    await expect(changedFiles(git, EXCLUDED)).rejects.toThrow("fatal: index file corrupt");
   });
 });
 

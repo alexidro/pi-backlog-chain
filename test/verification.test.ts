@@ -5,9 +5,13 @@ import {
   MAX_DIFF_CHARS,
   MAX_TEST_FINDING_CHARS,
   NO_CHANGES_REASON,
+  RECORD_ATTEMPTS,
+  RECORD_RETRY_PAUSE_MS,
   REVIEWER_MESSAGE,
+  changedAfterCommitMessage,
   decide,
   parseVerdict,
+  retryWrite,
   reviewPolicy,
   reviewerArgs,
   reviewerPrompt,
@@ -15,7 +19,9 @@ import {
   testCommandArgs,
   truncateEnd,
   truncateStart,
+  unrecordedCommitMessage,
   verifyItem,
+  writeCommittedOutcome,
   type TestRun,
   type Verdict,
   type VerificationSteps,
@@ -315,5 +321,137 @@ describe("verifyItem", () => {
     const { steps: s } = steps(git);
 
     await expect(verifyItem(item, s)).rejects.toThrow("the project is not a git repository");
+  });
+});
+
+describe("retryWrite", () => {
+  /** A write failing its first `failures` calls, and a sleep that only records its pauses. */
+  const flaky = (failures: number) => {
+    let calls = 0;
+    const pauses: number[] = [];
+    return {
+      write: async () => {
+        calls += 1;
+        if (calls <= failures) throw new Error(`write ${calls} failed`);
+        return `written on call ${calls}`;
+      },
+      sleep: async (ms: number) => {
+        pauses.push(ms);
+      },
+      calls: () => calls,
+      pauses,
+    };
+  };
+
+  it("writes once, without pausing, when the first write succeeds", async () => {
+    const fake = flaky(0);
+
+    expect(await retryWrite(fake.write, fake.sleep)).toBe("written on call 1");
+    expect(fake.calls()).toBe(1);
+    expect(fake.pauses).toEqual([]);
+  });
+
+  it("tries again after a pause until a write succeeds", async () => {
+    const fake = flaky(RECORD_ATTEMPTS - 1);
+
+    expect(await retryWrite(fake.write, fake.sleep)).toBe(`written on call ${RECORD_ATTEMPTS}`);
+    expect(fake.pauses).toEqual(Array(RECORD_ATTEMPTS - 1).fill(RECORD_RETRY_PAUSE_MS));
+  });
+
+  it("throws the last error after the last attempt, without a pause after it", async () => {
+    const fake = flaky(Infinity);
+
+    await expect(retryWrite(fake.write, fake.sleep)).rejects.toThrow(`write ${RECORD_ATTEMPTS} failed`);
+    expect(fake.calls()).toBe(RECORD_ATTEMPTS);
+    expect(fake.pauses).toHaveLength(RECORD_ATTEMPTS - 1);
+  });
+
+  it("takes the number of attempts and the pause as parameters", async () => {
+    const fake = flaky(Infinity);
+
+    await expect(retryWrite(fake.write, fake.sleep, 5, 10)).rejects.toThrow("write 5 failed");
+    expect(fake.pauses).toEqual([10, 10, 10, 10]);
+  });
+});
+
+describe("writeCommittedOutcome", () => {
+  /** Writes failing their first `failures` calls, logging every call; a sleep that does not wait. */
+  const writes = (stateFailures: number, backlogFailures: number) => {
+    const log: string[] = [];
+    const failing = (name: string, failures: number) => {
+      let calls = 0;
+      return async () => {
+        calls += 1;
+        log.push(`${name} ${calls}`);
+        if (calls <= failures) throw new Error(`${name} ${calls} failed`);
+      };
+    };
+    return { saveState: failing("state", stateFailures), regenerateBacklog: failing("backlog", backlogFailures), log };
+  };
+  const noSleep = async () => {};
+
+  it("writes the state, then backlog.md, once each when both succeed", async () => {
+    const fake = writes(0, 0);
+
+    expect(await writeCommittedOutcome(fake, noSleep)).toEqual({ kind: "written" });
+    expect(fake.log).toEqual(["state 1", "backlog 1"]);
+  });
+
+  it("retries only backlog.md after the state is written", async () => {
+    const fake = writes(0, RECORD_ATTEMPTS - 1);
+
+    expect(await writeCommittedOutcome(fake, noSleep)).toEqual({ kind: "written" });
+    expect(fake.log).toEqual(["state 1", ...Array.from({ length: RECORD_ATTEMPTS }, (_, i) => `backlog ${i + 1}`)]);
+  });
+
+  it("retries the state write, then writes backlog.md once", async () => {
+    const fake = writes(RECORD_ATTEMPTS - 1, 0);
+
+    expect(await writeCommittedOutcome(fake, noSleep)).toEqual({ kind: "written" });
+    expect(fake.log).toEqual([...Array.from({ length: RECORD_ATTEMPTS }, (_, i) => `state ${i + 1}`), "backlog 1"]);
+  });
+
+  it("reports backlog_failed, not a lost state, when only backlog.md keeps failing", async () => {
+    const fake = writes(0, Infinity);
+
+    const result = await writeCommittedOutcome(fake, noSleep);
+
+    expect(result.kind).toBe("backlog_failed");
+    expect(result.kind === "backlog_failed" && String(result.error)).toContain(`backlog ${RECORD_ATTEMPTS} failed`);
+    expect(fake.log.filter((call) => call.startsWith("state"))).toEqual(["state 1"]);
+  });
+
+  it("reports state_failed and leaves backlog.md alone when the state write keeps failing", async () => {
+    const fake = writes(Infinity, 0);
+
+    const result = await writeCommittedOutcome(fake, noSleep);
+
+    expect(result.kind).toBe("state_failed");
+    expect(result.kind === "state_failed" && String(result.error)).toContain(`state ${RECORD_ATTEMPTS} failed`);
+    expect(fake.log).toEqual(Array.from({ length: RECORD_ATTEMPTS }, (_, i) => `state ${i + 1}`));
+  });
+});
+
+describe("unrecordedCommitMessage", () => {
+  it("names the item, the commit and the state file, and tells the operator to reconcile them", () => {
+    const message = unrecordedCommitMessage("AUTH-1", "abc123def456", ".pi/chain/state.json", "EBUSY: resource busy");
+
+    expect(message).toBe(
+      "AUTH-1 is committed as abc123def456, but its outcome could not be recorded in .pi/chain/state.json (EBUSY: resource busy). " +
+        "AUTH-1 is still in_progress there: reconcile .pi/chain/state.json with commit abc123def456 before running /backlog-chain-start, " +
+        "which would otherwise close AUTH-1 as an interrupted attempt",
+    );
+  });
+});
+
+describe("changedAfterCommitMessage", () => {
+  it("names the item and the commit, lists the files and suggests .gitignore", () => {
+    const message = changedAfterCommitMessage("AUTH-1", "abc123", ["?? coverage/index.html", "M snapshot.json"]);
+
+    expect(message).toBe(
+      "AUTH-1 is committed as abc123, but files outside the chain files are still changed after the commit " +
+        "(?? coverage/index.html, M snapshot.json), probably written by the tests: add them to .gitignore if they are generated, " +
+        "otherwise commit or remove them, then run /backlog-chain-start",
+    );
   });
 });

@@ -154,12 +154,17 @@ export async function checkRepository(git: GitExec): Promise<void> {
  * branch would take changes that are not the item's.
  */
 export async function ensureCleanTree(git: GitExec, excluded: readonly string[]): Promise<void> {
-  const status = await run(git, porcelainStatus(excluded));
-  if (status === "") return;
-  const files = status.split("\n").map((line) => line.trim());
+  const files = await changedFiles(git, excluded);
+  if (files.length === 0) return;
   throw new Error(
     `the working tree has uncommitted changes outside the chain files (${files.join(", ")}): commit or stash them, then run /backlog-chain-start`,
   );
+}
+
+/** The `git status --porcelain` lines of the changes outside the chain's own files (`?? notes.txt`); empty when clean. */
+export async function changedFiles(git: GitExec, excluded: readonly string[]): Promise<string[]> {
+  const status = await run(git, porcelainStatus(excluded));
+  return status === "" ? [] : status.split("\n").map((line) => line.trim());
 }
 
 /**

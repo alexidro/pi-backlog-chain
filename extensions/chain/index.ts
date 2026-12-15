@@ -16,6 +16,7 @@ import {
   readSpecTexts,
   regenerateBacklog,
   saveState,
+  stateFileName,
   writeAtomic,
   type ChainPaths,
   type LoadedChain,
@@ -23,6 +24,7 @@ import {
 } from "../../src/files.ts";
 import {
   chainOwnedPaths,
+  changedFiles,
   checkRepository,
   ensureCleanTree,
   saveAndClean,
@@ -56,12 +58,15 @@ import { computeStatuses } from "../../src/status.ts";
 import {
   REVIEW_TIMEOUT_MS,
   TEST_TIMEOUT_MS,
+  changedAfterCommitMessage,
   reviewPolicy,
   reviewerArgs,
   reviewerPrompt,
   reviewerVerdict,
   testCommandArgs,
+  unrecordedCommitMessage,
   verifyItem,
+  writeCommittedOutcome,
   type TestRun,
   type Verdict,
 } from "../../src/verification.ts";
@@ -77,6 +82,9 @@ const files = nodeFileSystem(fsp);
 const now = () => new Date().toISOString();
 const chainPaths = (ctx: ExtensionContext): ChainPaths => ({ root: ctx.cwd, configDir: CONFIG_DIR_NAME });
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Told to the agent in a `chain_report` result when the chain stops during the call. */
+const END_TURN = "The chain is stopped: end your turn now without further changes.";
 /** Git commands are quick; the timeout only guards against one waiting for input (a signing prompt, a lock). */
 const GIT_TIMEOUT_MS = 2 * 60 * 1000;
 /** Reported statuses that mean "implemented": the extension verifies them before recording them. */
@@ -352,25 +360,71 @@ export default function (pi: ExtensionAPI) {
         } catch (error) {
           if (error instanceof AbortedReport) throw error;
           stopChain(ctx, `${params.item} could not be verified or saved: ${errorText(error)}`);
-          throw new Error(`${errorText(error)}. The chain is stopped: end your turn now without further changes.`);
+          throw new Error(`${errorText(error)}. ${END_TURN}`);
         }
 
         // Verification can take minutes: record on the state as it is now.
-        const fresh = await loadOrThrow(paths);
-        const outcome = verification
-          ? applyVerification(fresh.state, params, manualCheck, verification, now())
-          : applyReport(fresh.state, params, manualCheck, now());
-        if (!outcome.ok) throw new Error(outcome.error);
-        const state = saved.kind === "saved" ? withFailedBranch(outcome.state, [params.item], saved.branch) : outcome.state;
-        await persist(paths, fresh, state);
+        const committed = verification?.kind === "passed" ? verification.commit : undefined;
+        // A committed item whose outcome misses the state would stay in_progress and be closed later as a failed
+        // attempt: the chain stops and names the commit.
+        const unrecorded = (commit: string, error: unknown) => {
+          const reason = errorText(error);
+          stopChain(ctx, unrecordedCommitMessage(params.item, commit, stateFileName(paths), reason));
+          return new Error(`${params.item} is committed as ${commit} but could not be recorded: ${reason}. ${END_TURN}`);
+        };
+        const computeOutcome = async () => {
+          const fresh = await loadOrThrow(paths);
+          const outcome = verification
+            ? applyVerification(fresh.state, params, manualCheck, verification, now())
+            : applyReport(fresh.state, params, manualCheck, now());
+          if (!outcome.ok) throw new Error(outcome.error);
+          const state = saved.kind === "saved" ? withFailedBranch(outcome.state, [params.item], saved.branch) : outcome.state;
+          return { fresh, recorded: outcome.recorded, state };
+        };
+        const { fresh, recorded, state } = await computeOutcome().catch((error: unknown) => {
+          throw committed === undefined ? error : unrecorded(committed, error);
+        });
+        if (committed === undefined) await persist(paths, fresh, state);
+        else {
+          // Computed once, only the writes are retried: a retry after the state is written must not judge the report again.
+          const written = await writeCommittedOutcome(
+            {
+              saveState: () => saveState(files, paths, state),
+              regenerateBacklog: () => regenerateBacklog(files, paths, { ...fresh, state }),
+            },
+            sleep,
+          );
+          if (written.kind === "state_failed") throw unrecorded(committed, written.error);
+          if (written.kind === "backlog_failed") {
+            const message = `${params.item} is recorded, but ${fresh.config.backlog} could not be regenerated (${errorText(written.error)}): it is regenerated at the next session start`;
+            report(ctx, { level: "warning", message });
+          }
+        }
+
+        // Recorded first: the item stays accepted. Files still changed now were written after staging (by the tests
+        // or the reviewer) and would end up in the next item's commit.
+        let stopped: string | undefined;
+        if (committed !== undefined) {
+          try {
+            const left = await changedFiles(gitIn(ctx.cwd), excludedPaths(chain, paths));
+            if (left.length > 0) stopped = changedAfterCommitMessage(params.item, committed, left);
+          } catch (error) {
+            stopped = `${params.item} is committed as ${committed}, but the working tree could not be checked after the commit: ${errorText(error)}`;
+          }
+          if (stopped) stopChain(ctx, stopped);
+        }
 
         const remaining = batchItems.filter((id) => state.items[id]?.status === "in_progress");
-        const next = remaining.length > 0 ? `Still to report: ${remaining.join(", ")}.` : "Every batch item is reported.";
+        const next = stopped
+          ? `${stopped}. ${END_TURN}`
+          : remaining.length > 0
+            ? `Still to report: ${remaining.join(", ")}.`
+            : "Every batch item is reported.";
         const savedBranch = saved.kind === "saved" ? saved.branch : undefined;
-        const text = reportResultText(params, outcome.recorded, verification, savedBranch);
+        const text = reportResultText(params, recorded, verification, savedBranch);
         return {
           content: [{ type: "text", text: `${text} ${next}` }],
-          details: { item: params.item, recorded: outcome.recorded, remaining },
+          details: { item: params.item, recorded, remaining },
         };
       },
     });

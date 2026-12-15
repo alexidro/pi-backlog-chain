@@ -179,6 +179,92 @@ export function decide(test: TestRun, verdict: Verdict | undefined): Decision {
   return { kind: "fail", reason: `final review requested changes: ${verdict.findings[0] ?? "no findings"}`, findings: verdict.findings };
 }
 
+/** How many times an item's outcome is written to the state before the chain gives up. */
+export const RECORD_ATTEMPTS = 3;
+/** Pause between two attempts to write an item's outcome. */
+export const RECORD_RETRY_PAUSE_MS = 500;
+
+/**
+ * Runs `write` until it succeeds, at most `attempts` times with a pause of `pauseMs` between two of them, and
+ * returns its result; throws the last error when every attempt fails. Once an item is committed its outcome must
+ * reach the state, so a transient failure (a locked or busy file) gets another chance.
+ */
+export async function retryWrite<T>(
+  write: () => Promise<T>,
+  sleep: (ms: number) => Promise<void>,
+  attempts: number = RECORD_ATTEMPTS,
+  pauseMs: number = RECORD_RETRY_PAUSE_MS,
+): Promise<T> {
+  let lastError: unknown = new Error("no write attempted");
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await write();
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) await sleep(pauseMs);
+    }
+  }
+  throw lastError;
+}
+
+/** The writes of a committed item's outcome, computed once beforehand: the state, then `backlog.md` from it. */
+export interface CommittedOutcomeWrites {
+  readonly saveState: () => Promise<void>;
+  readonly regenerateBacklog: () => Promise<void>;
+}
+
+/**
+ * How the writes of a committed item's outcome ended. `backlog_failed`: the state is written, only `backlog.md` is
+ * stale, and it is regenerated at the next session start. `state_failed`: nothing is recorded.
+ */
+export type CommittedOutcomeWrite =
+  | { readonly kind: "written" }
+  | { readonly kind: "backlog_failed"; readonly error: unknown }
+  | { readonly kind: "state_failed"; readonly error: unknown };
+
+/**
+ * Writes a committed item's outcome: the state, then `backlog.md`, each retried on its own with `retryWrite`. Only
+ * the writes are retried, never the outcome: once the state is written the item is recorded, and recomputing the
+ * outcome on that state would reject the report as already recorded.
+ */
+export async function writeCommittedOutcome(
+  writes: CommittedOutcomeWrites,
+  sleep: (ms: number) => Promise<void>,
+): Promise<CommittedOutcomeWrite> {
+  try {
+    await retryWrite(writes.saveState, sleep);
+  } catch (error) {
+    return { kind: "state_failed", error };
+  }
+  try {
+    await retryWrite(writes.regenerateBacklog, sleep);
+  } catch (error) {
+    return { kind: "backlog_failed", error };
+  }
+  return { kind: "written" };
+}
+
+/** Why the chain stops when an item is committed but its outcome could not be recorded in the state. */
+export function unrecordedCommitMessage(id: string, commit: string, stateFile: string, error: string): string {
+  return (
+    `${id} is committed as ${commit}, but its outcome could not be recorded in ${stateFile} (${error}). ` +
+    `${id} is still in_progress there: reconcile ${stateFile} with commit ${commit} before running /backlog-chain-start, ` +
+    `which would otherwise close ${id} as an interrupted attempt`
+  );
+}
+
+/**
+ * Why the chain stops when files are still changed after an item's commit: files written after the changes were
+ * staged, by the tests or the reviewer. The next item's commit would take them, so the operator must decide.
+ */
+export function changedAfterCommitMessage(id: string, commit: string, files: readonly string[]): string {
+  return (
+    `${id} is committed as ${commit}, but files outside the chain files are still changed after the commit ` +
+    `(${files.join(", ")}), probably written by the tests: add them to .gitignore if they are generated, ` +
+    `otherwise commit or remove them, then run /backlog-chain-start`
+  );
+}
+
 /** Reason of an accepted report with nothing to commit. */
 export const NO_CHANGES_REASON = "no changes to commit";
 
