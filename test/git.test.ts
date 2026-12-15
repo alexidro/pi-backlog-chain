@@ -4,6 +4,7 @@ import {
   chainOwnedPaths,
   changedFiles,
   checkRepository,
+  commitGitignore,
   commitMessage,
   commitStaged,
   ensureCleanTree,
@@ -11,6 +12,7 @@ import {
   ignorePattern,
   pathspec,
   porcelainStatus,
+  readGitignoreGitState,
   saveAndClean,
   stageChanges,
   stageAll,
@@ -301,5 +303,87 @@ describe("saveAndClean", () => {
     await expect(saveAndClean(git, EXCLUDED, "AUTH-1", 1)).rejects.toThrow(
       "changes of AUTH-1 saved on chain/failed/AUTH-1-1, but the working tree could not be cleaned: files still changed: M stuck.txt",
     );
+  });
+});
+
+describe("readGitignoreGitState", () => {
+  const STATUS = ["status", "--porcelain", "--untracked-files=all", "--", ".gitignore"];
+  const repo = (status: string) => (args: readonly string[]) =>
+    args[0] === "rev-parse" ? { stdout: "true\n" } : args[0] === "status" ? { stdout: status } : undefined;
+
+  it("is clean when .gitignore has no uncommitted changes, or is missing", async () => {
+    const { git, calls } = fakeGit(repo(""));
+
+    expect(await readGitignoreGitState(git)).toBe("clean");
+    expect(calls).toEqual([["rev-parse", "--is-inside-work-tree"], STATUS]);
+  });
+
+  it.each([" M .gitignore\n", "M  .gitignore\n", "A  .gitignore\n", "?? .gitignore\n", " D .gitignore\n"])(
+    "is dirty when git status reports %j",
+    async (status) => {
+      expect(await readGitignoreGitState(fakeGit(repo(status)).git)).toBe("dirty");
+    },
+  );
+
+  it("is no_git outside a work tree, when status fails, or when git cannot run", async () => {
+    expect(await readGitignoreGitState(fakeGit(() => ({ code: 128, stderr: "not a git repository" })).git)).toBe("no_git");
+    const statusFails = fakeGit((args) => (args[0] === "status" ? { code: 128 } : { stdout: "true\n" }));
+    expect(await readGitignoreGitState(statusFails.git)).toBe("no_git");
+    expect(await readGitignoreGitState(async () => Promise.reject(new Error("spawn git ENOENT")))).toBe("no_git");
+  });
+});
+
+describe("commitGitignore", () => {
+  const ADD = ["add", "--", ".gitignore"];
+  const COMMIT = ["commit", "-q", "--only", "-m", "Ignore backlog-chain local files", "--", ".gitignore"];
+  const RESET = ["reset", "-q", "--", ".gitignore"];
+  const BRANCH = ["symbolic-ref", "--short", "-q", "HEAD"];
+
+  it("stages and commits .gitignore alone, then names the branch", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "symbolic-ref" ? { stdout: "main\n" } : undefined));
+
+    expect(await commitGitignore(git)).toEqual({ ok: true, branch: "main" });
+    expect(calls).toEqual([ADD, COMMIT, BRANCH]);
+  });
+
+  it("leaves other staged files out: every call names .gitignore alone and the commit takes only that path", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "symbolic-ref" ? { stdout: "main\n" } : undefined));
+
+    await commitGitignore(git);
+
+    for (const call of calls.slice(0, 2)) expect(call.slice(call.indexOf("--"))).toEqual(["--", ".gitignore"]);
+    expect(calls[1]).toContain("--only");
+    expect(calls.some((call) => call.includes("-A") || call.includes("-a") || call.includes("."))).toBe(false);
+  });
+
+  it("reports a detached HEAD without a branch", async () => {
+    const { git } = fakeGit((args) => (args[0] === "symbolic-ref" ? { code: 1 } : undefined));
+
+    expect(await commitGitignore(git)).toEqual({ ok: true });
+  });
+
+  it("unstages .gitignore when a hook refuses the commit, leaving the file alone", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "commit" ? { code: 1, stderr: "lint failed\nmore" } : undefined));
+
+    expect(await commitGitignore(git)).toEqual({ ok: false, error: "git commit failed: lint failed" });
+    expect(calls).toEqual([ADD, COMMIT, RESET]);
+  });
+
+  it("says .gitignore is still staged when unstaging it fails too", async () => {
+    const { git } = fakeGit((args) =>
+      args[0] === "commit" ? { code: 128, stderr: "Author identity unknown" } : args[0] === "reset" ? { code: 128, stderr: "index locked" } : undefined,
+    );
+
+    expect(await commitGitignore(git)).toEqual({
+      ok: false,
+      error: "git commit failed: Author identity unknown; .gitignore is still staged (git reset -q -- .gitignore failed: index locked)",
+    });
+  });
+
+  it("does not commit when staging fails", async () => {
+    const { git, calls } = fakeGit((args) => (args[0] === "add" ? { code: 1, stderr: "paths are ignored" } : undefined));
+
+    expect(await commitGitignore(git)).toEqual({ ok: false, error: "git add -- .gitignore failed: paths are ignored" });
+    expect(calls).toEqual([ADD]);
   });
 });

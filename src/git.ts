@@ -238,6 +238,61 @@ export async function saveAndClean(
   return { kind: "saved", branch, commit };
 }
 
+/** The project's `.gitignore`, relative to the project root where git runs. */
+const GITIGNORE = ".gitignore";
+export const GITIGNORE_COMMIT_MESSAGE = "Ignore backlog-chain local files";
+export const gitignoreStatus: GitCommand = ["status", "--porcelain", "--untracked-files=all", "--", GITIGNORE];
+/** Stages `.gitignore`: a new file must be in the index before `commit --only` accepts its path. */
+export const stageGitignore: GitCommand = ["add", "--", GITIGNORE];
+/** Commits `.gitignore` alone: other staged files stay staged and out of the commit. Hooks run. */
+export const commitGitignoreOnly = (message: string): GitCommand => ["commit", "-q", "--only", "-m", message, "--", GITIGNORE];
+/** Puts the index entry of `.gitignore` back to HEAD (none on a branch without commits); the file is left alone. */
+export const unstageGitignore: GitCommand = ["reset", "-q", "--", GITIGNORE];
+/** The branch HEAD points to; exits 1 on a detached HEAD. */
+export const currentBranch: GitCommand = ["symbolic-ref", "--short", "-q", "HEAD"];
+
+/**
+ * Whether the setup can commit `.gitignore`: `no_git` outside a git work tree (or without git), `dirty` when
+ * `.gitignore` has uncommitted changes (modified, staged, untracked), `clean` otherwise. A missing file is clean.
+ */
+export type GitignoreGitState = "no_git" | "dirty" | "clean";
+
+export async function readGitignoreGitState(git: GitExec): Promise<GitignoreGitState> {
+  try {
+    const inside = await git(insideWorkTree);
+    if (inside.code !== 0 || inside.stdout.trim() !== "true") return "no_git";
+    const status = await git(gitignoreStatus);
+    if (status.code !== 0) return "no_git";
+    return status.stdout.trim() === "" ? "clean" : "dirty";
+  } catch {
+    return "no_git";
+  }
+}
+
+export type GitignoreCommitResult =
+  /** `branch` is undefined on a detached HEAD. */
+  | { readonly ok: true; readonly branch?: string }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Commits `.gitignore` alone, with hooks. When git refuses (a hook, a missing identity) the file keeps its content
+ * and its index entry goes back to HEAD, so nothing is left staged by the setup; the error is returned, not thrown.
+ */
+export async function commitGitignore(git: GitExec): Promise<GitignoreCommitResult> {
+  const added = await git(stageGitignore);
+  if (added.code !== 0) return { ok: false, error: `${commandText(stageGitignore)} failed: ${firstErrorLine(added)}` };
+  const committed = await git(commitGitignoreOnly(GITIGNORE_COMMIT_MESSAGE));
+  if (committed.code !== 0) {
+    const error = `git commit failed: ${firstErrorLine(committed)}`;
+    const reset = await git(unstageGitignore);
+    if (reset.code === 0) return { ok: false, error };
+    return { ok: false, error: `${error}; .gitignore is still staged (${commandText(unstageGitignore)} failed: ${firstErrorLine(reset)})` };
+  }
+  const branch = await git(currentBranch);
+  const name = branch.stdout.trim();
+  return branch.code === 0 && name !== "" ? { ok: true, branch: name } : { ok: true };
+}
+
 async function freeBranchName(git: GitExec, base: string): Promise<string> {
   for (const candidate of branchCandidates(base)) {
     if ((await git(branchExists(candidate))).code !== 0) return candidate;

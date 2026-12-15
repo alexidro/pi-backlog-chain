@@ -36,7 +36,9 @@ import {
   chainOwnedPaths,
   changedFiles,
   checkRepository,
+  commitGitignore,
   ensureCleanTree,
+  readGitignoreGitState,
   saveAndClean,
   type GitExec,
   type SaveResult,
@@ -78,7 +80,9 @@ import {
   BACKLOG_FILE_CHOICES,
   BACKLOG_QUESTIONNAIRE,
   CONFIG_QUESTIONNAIRE,
+  GITIGNORE_UNCOMMITTED_MESSAGE,
   GLOBAL_QUESTIONNAIRE,
+  NO_LONGER_INITIALIZED_MESSAGE,
   SPECS_DIR_QUESTIONNAIRE,
   SPECS_FOLDER_CHOICES,
   answerQuestion,
@@ -88,22 +92,27 @@ import {
   configSummary,
   existingSpecIds,
   foreignBacklogMessage,
-  gitignoreEntry,
+  gitignoreQuestion,
   globalConfigFromDraft,
   globalDraft,
   hasGitignoreEntry,
   isForeignBacklog,
+  notInitializedAction,
   promptFor,
   readSpecsFolder,
   serializeConfig,
+  setupDoneReport,
   setupSummary,
   specCount,
+  specFilesWithInvalidName,
   specsElsewhereNotice,
   specsFolderTitle,
   startQuestionnaire,
   type Draft,
+  type GitignoreChoice,
   type QuestionContext,
   type Questionnaire,
+  type SetupOutcome,
   type SetupPlan,
 } from "../../src/setup.ts";
 import type { GlobalConfig } from "../../src/global-config.ts";
@@ -164,10 +173,17 @@ const ChainReportParams = Type.Object({
   files: Type.Array(Type.String(), { description: "Files changed for this item" }),
 });
 
+/** Thrown by `loadOrThrow` when `chain.json` is missing. */
+class ProjectNotInitialized extends Error {
+  constructor() {
+    super(NOT_INITIALIZED_MESSAGE);
+  }
+}
+
 /** Loads the chain for a handler; problems become an Error with the reason. */
 async function loadOrThrow(paths: ChainPaths): Promise<LoadedChain> {
   const loaded = await loadChain(files, paths);
-  if (loaded.kind === "not_initialized") throw new Error(NOT_INITIALIZED_MESSAGE);
+  if (loaded.kind === "not_initialized") throw new ProjectNotInitialized();
   if (loaded.kind !== "ok") throw new Error(`chain files are invalid: ${loaded.errors.join("; ")}`);
   return loaded.chain;
 }
@@ -336,21 +352,21 @@ async function askQuestions(
   return state.draft;
 }
 
-const setupCancelled = (ctx: ExtensionContext) => {
+const setupCancelled = (ctx: ExtensionContext): SetupOutcome => {
   report(ctx, { level: "info", message: "Setup cancelled: nothing written, the project is not initialized" });
-  return false;
+  return "not_initialized";
 };
 
 /**
  * The guided setup, in the operator's session: questions, existing specs check, summary and confirmation, then the
- * writes. Returns true when the project is initialized at the end. Needs a UI; runs no new session.
+ * writes and the optional `.gitignore` commit through `git`. Needs a UI; runs no new session.
  */
-async function runSetup(ctx: ExtensionCommandContext): Promise<boolean> {
+async function runSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<SetupOutcome> {
   try {
     const paths = chainPaths(ctx);
     if (await isInitialized(files, paths)) {
       report(ctx, { level: "info", message: `This project is already initialized: run ${CONFIG_COMMAND} to change its settings` });
-      return true;
+      return "initialized";
     }
     const useDefaults = "Use defaults";
     const stepByStep = "Configure step by step";
@@ -375,6 +391,7 @@ async function runSetup(ctx: ExtensionCommandContext): Promise<boolean> {
     }
 
     let markDone: string[] = [];
+    let markDoneSkipped = 0;
     for (;;) {
       const { specsDir } = configFromDraft(draft, CONFIG_DIR_NAME);
       const summary = await readSpecsFolder(files, paths, specsDir);
@@ -385,7 +402,10 @@ async function runSetup(ctx: ExtensionCommandContext): Promise<boolean> {
       );
       const choice = SPECS_FOLDER_CHOICES.find((entry) => entry.label === label)?.choice ?? "cancel";
       if (choice === "cancel") return setupCancelled(ctx);
-      if (choice === "mark_done") markDone = existingSpecIds(summary);
+      if (choice === "mark_done") {
+        markDone = existingSpecIds(summary);
+        markDoneSkipped = specFilesWithInvalidName(summary);
+      }
       if (choice !== "another_folder") break;
       const answered = await askQuestions(ctx, SPECS_DIR_QUESTIONNAIRE, draft, context);
       if (!answered) return setupCancelled(ctx);
@@ -412,20 +432,17 @@ async function runSetup(ctx: ExtensionCommandContext): Promise<boolean> {
       return setupCancelled(ctx);
     }
 
-    let addGitignoreEntry = false;
+    let gitignore: GitignoreChoice = "leave";
     if (!hasGitignoreEntry(await files.readText(join(ctx.cwd, ".gitignore")), CONFIG_DIR_NAME)) {
-      const entry = gitignoreEntry(CONFIG_DIR_NAME);
-      const add = `Add ${entry} to .gitignore`;
-      const leave = "Leave .gitignore as it is";
-      const answer = await ctx.ui.select(
-        `${entry} holds local files (state, logs, drafts and lock). Add it to .gitignore?`,
-        [add, leave, CANCEL],
-      );
-      if (answer !== add && answer !== leave) return setupCancelled(ctx);
-      addGitignoreEntry = answer === add;
+      // Read before anything is written: the commit is offered only for a .gitignore that was clean before the setup.
+      const question = gitignoreQuestion(CONFIG_DIR_NAME, await readGitignoreGitState(git));
+      const label = await ctx.ui.select(question.title, question.choices.map((entry) => entry.label));
+      const choice = question.choices.find((entry) => entry.label === label)?.choice;
+      if (choice === undefined) return setupCancelled(ctx);
+      gitignore = choice;
     }
 
-    const plan: SetupPlan = { config, markDone, addGitignoreEntry, ...(globalConfig ? { globalConfig } : {}) };
+    const plan: SetupPlan = { config, markDone, markDoneSkipped, gitignore, ...(globalConfig ? { globalConfig } : {}) };
     const summary = setupSummary(plan, paths, context, globalFile).join("\n");
     if (!(await ctx.ui.confirm("Write the backlog-chain setup?", summary))) return setupCancelled(ctx);
 
@@ -435,55 +452,71 @@ async function runSetup(ctx: ExtensionCommandContext): Promise<boolean> {
         level: "error",
         message: `Setup stopped, nothing written: ${result.errors.join("; ")}`,
       });
-      return false;
+      return "not_initialized";
     }
-    // The chain needs a clean working tree: a changed .gitignore must be committed before the first batch.
-    const gitignoreNote = addGitignoreEntry ? "; .gitignore changed: commit it before the chain runs a batch" : "";
-    report(ctx, {
-      level: "info",
-      message: `backlog-chain is set up: settings in ${configFileName(paths)}, specs in ${config.specsDir}${gitignoreNote}`,
-    });
-    return true;
+    // The setup is complete from here: a failed commit leaves the line in .gitignore and only changes the message.
+    const commit =
+      gitignore === "add_and_commit"
+        ? await commitGitignore(git).catch((error: unknown) => ({ ok: false as const, error: errorText(error) }))
+        : undefined;
+    const done = setupDoneReport(configFileName(paths), config.specsDir, gitignore, commit);
+    report(ctx, { level: done.level, message: done.message });
+    return done.outcome;
   } catch (error) {
     report(ctx, { level: "error", message: `Setup failed: ${errorText(error)}` });
-    return false;
+    return "not_initialized";
   }
 }
 
-/** Offers the setup in a project that is not initialized; true when the operator ran it to the end. */
-async function offerSetup(ctx: ExtensionCommandContext): Promise<boolean> {
+/** Offers the setup in a project that is not initialized; `not_initialized` when the operator cancels it. */
+async function offerSetup(ctx: ExtensionCommandContext, git: GitExec): Promise<SetupOutcome> {
   const choice = await ctx.ui.select("This project is not initialized for backlog-chain.", [RUN_SETUP, CANCEL]);
-  return choice === RUN_SETUP ? runSetup(ctx) : false;
+  return choice === RUN_SETUP ? runSetup(ctx, git) : "not_initialized";
 }
 
 /**
- * First check of every command except the setup: true when the project is initialized, possibly by a setup the
- * operator runs now from the dialog. Without a UI it only reports that the setup is needed.
+ * First check of the chain commands: true when the project is initialized, possibly by a setup the operator runs now
+ * from the dialog, and the command can go on. See `notInitializedAction` for a project that is not initialized:
+ * `stopChain` runs for a command the chain dispatched itself.
  */
-async function requireInitialized(ctx: ExtensionCommandContext): Promise<boolean> {
+async function requireInitialized(
+  ctx: ExtensionCommandContext,
+  git: GitExec,
+  dispatchedByChain: boolean,
+  stopChain: () => void,
+): Promise<boolean> {
   try {
     if (await isInitialized(files, chainPaths(ctx))) return true;
   } catch (error) {
     report(ctx, { level: "error", message: `Cannot read ${configFileName(chainPaths(ctx))}: ${errorText(error)}` });
     return false;
   }
-  if (!ctx.hasUI) {
-    report(ctx, { level: "warning", message: NOT_INITIALIZED_MESSAGE });
-    return false;
+  switch (notInitializedAction(dispatchedByChain, ctx.hasUI)) {
+    case "stop_chain":
+      stopChain();
+      return false;
+    case "report":
+      report(ctx, { level: "warning", message: NOT_INITIALIZED_MESSAGE });
+      return false;
+    case "offer_setup": {
+      const outcome = await offerSetup(ctx, git);
+      // A batch needs a clean working tree: stop now with the reason instead of failing at the first batch.
+      if (outcome === "gitignore_uncommitted") report(ctx, { level: "warning", message: GITIGNORE_UNCOMMITTED_MESSAGE });
+      return outcome === "initialized";
+    }
   }
-  return offerSetup(ctx);
 }
 
 /**
  * `/backlog-chain-config`: the setup questions from the current values, then an atomic rewrite of `chain.json`. A
  * project that is not initialized is offered the setup instead. Needs a UI.
  */
-async function runConfig(ctx: ExtensionCommandContext): Promise<void> {
+async function runConfig(ctx: ExtensionCommandContext, git: GitExec): Promise<void> {
   const paths = chainPaths(ctx);
   try {
     const loaded = await loadConfig(files, paths);
     if (loaded.kind === "not_initialized") {
-      await offerSetup(ctx);
+      await offerSetup(ctx, git);
       return;
     }
     if (loaded.kind === "config_error") {
@@ -540,8 +573,12 @@ export default function (pi: ExtensionAPI) {
   let listeningState: ListeningState = "paused";
   /** The watcher and the wake-up scheduler of a listening chain; undefined when this instance is not listening. */
   let listener: Listener | undefined;
-  /** True from a wake-up until the command it dispatches runs, so a second wake-up does not dispatch another. */
-  let wakePending = false;
+  /**
+   * True from the moment the chain dispatches /backlog-chain-next itself (a wake-up of the listener, the next step
+   * after a batch) until a chain command runs. The dispatched command runs in this same session, so the flag tells it
+   * apart from one typed by hand; it also keeps a second wake-up from dispatching another.
+   */
+  let nextDispatched = false;
 
   /** Moves the cycle; a stopped chain stops listening. */
   const applyEvent = (event: ListeningEvent) => {
@@ -554,7 +591,7 @@ export default function (pi: ExtensionAPI) {
     listener?.watcher?.close();
     listener?.scheduler.stop();
     listener = undefined;
-    wakePending = false;
+    nextDispatched = false;
   };
 
   /**
@@ -569,12 +606,12 @@ export default function (pi: ExtensionAPI) {
         debounceMs: config.debounceMs,
         pollMs: config.pollMs,
         onWake: () => {
-          if (listeningState !== "listening" || wakePending || cycleRunning || !ctx.isIdle()) return;
-          wakePending = true;
+          if (listeningState !== "listening" || nextDispatched || cycleRunning || !ctx.isIdle()) return;
+          nextDispatched = true;
           try {
             pi.sendUserMessage(NEXT_COMMAND, { expandPromptTemplates: true });
           } catch (error) {
-            wakePending = false;
+            nextDispatched = false;
             report(ctx, { level: "warning", message: `Chain could not wake up: ${errorText(error)}` });
           }
         },
@@ -601,14 +638,19 @@ export default function (pi: ExtensionAPI) {
     listener = started;
   };
 
-  const stopChain = (ctx: ExtensionContext, message: string) => {
+  /** Stops the chain on an error: the lock and the listener are given back, the reason is reported (`notice`). */
+  const stopChain = (ctx: ExtensionContext, message: string, notice = `Chain stopped: ${message}`) => {
     chainActive = false;
     stopReason = message;
     applyEvent({ type: "stop" });
     void releaseChainLock(chainPaths(ctx));
-    report(ctx, { level: "error", message: `Chain stopped: ${message}` });
+    report(ctx, { level: "error", message: notice });
     if (marker) showPaused(ctx);
   };
+
+  /** The chain finds `chain.json` gone on its own: it stops without a dialog, since nobody may be at the keyboard. */
+  const stopNotInitialized = (ctx: ExtensionContext) =>
+    stopChain(ctx, NO_LONGER_INITIALIZED_MESSAGE, NO_LONGER_INITIALIZED_MESSAGE);
 
   /** The chain waits for the operator: the lock is given back and the status turns grey. Nothing is reported. */
   const pauseChain = (ctx: ExtensionContext) => {
@@ -984,8 +1026,10 @@ export default function (pi: ExtensionAPI) {
 
   /** Handler of `/backlog-chain-start` and `/backlog-chain-next`: typed by hand, the two behave the same. */
   const chainCommand = (command: string) => async (_args: string, ctx: ExtensionCommandContext) => {
-    // The command a wake-up dispatched has arrived, whether or not the guards below let it run: the next wake-up may dispatch again.
-    wakePending = false;
+    // The command the chain dispatched has arrived, whether or not the guards below let it run: the next wake-up may
+    // dispatch again. Only /backlog-chain-next is ever dispatched; /backlog-chain-start is always typed by hand.
+    const dispatchedByChain = command === NEXT_COMMAND && nextDispatched;
+    nextDispatched = false;
     if (!ctx.isProjectTrusted()) {
       report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
       return;
@@ -1001,7 +1045,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     // A setup run from the dialog happens here, in this session: the command goes on with the same, still fresh, ctx.
-    if (!(await requireInitialized(ctx))) return;
+    if (!(await requireInitialized(ctx, gitIn(ctx.cwd), dispatchedByChain, () => stopNotInitialized(ctx)))) return;
     stopReason = undefined;
     cycleRunning = true;
     try {
@@ -1032,7 +1076,7 @@ export default function (pi: ExtensionAPI) {
         report(ctx, { level: "warning", message: `${SETUP_COMMAND} needs the interactive TUI: nothing written` });
         return;
       }
-      await runSetup(ctx);
+      await runSetup(ctx, gitIn(ctx.cwd));
     },
   });
 
@@ -1050,7 +1094,7 @@ export default function (pi: ExtensionAPI) {
         report(ctx, { level: "warning", message });
         return;
       }
-      await runConfig(ctx);
+      await runConfig(ctx, gitIn(ctx.cwd));
     },
   });
 
@@ -1144,10 +1188,12 @@ export default function (pi: ExtensionAPI) {
         return;
       }
     } catch (error) {
-      stopChain(ctx, errorText(error));
+      if (error instanceof ProjectNotInitialized) stopNotInitialized(ctx);
+      else stopChain(ctx, errorText(error));
       return;
     }
     applyEvent({ type: "run_settled" });
+    nextDispatched = true;
     pi.sendUserMessage(NEXT_COMMAND, { expandPromptTemplates: true });
   });
 

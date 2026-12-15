@@ -9,6 +9,7 @@ All notable changes to this package are documented here. Pi shows the entries ne
 - Interactive setup: `/backlog-chain-setup` initializes a project with guided questions (defaults shown, invalid answers repeated, questions that do not apply skipped), checks an existing specs folder (summary, optional "mark existing as done"), never overwrites a backlog file the chain did not generate, and writes `.pi/chain.json`, a spec guide and template in `specsDir`, `backlog.md` and an optional `.gitignore` entry. `/backlog-chain-config` changes the settings afterwards. Both need the interactive TUI.
 - Global settings file `~/.pi/agent/chain.json` (weekly quota reset), validated like the project file.
 - `README.md` and files starting with `_` in `specsDir` are no longer read as items.
+- Setup `.gitignore` question: leave it, add the line, or add it and commit it (only `.gitignore`, only when it had no uncommitted changes). When the project stops being initialized while the chain runs by itself, the chain stops with a notification instead of opening a dialog.
 
 - Validation and defaults for `.pi/chain.json`.
 - Spec frontmatter parsing, `state.json`, status cascade with parking, batch selection and `backlog.md` rendering, as tested pure functions.

@@ -1,5 +1,6 @@
 import { join, posix } from "node:path";
 import { GENERATED_HEADER } from "./backlog.ts";
+import { GITIGNORE_COMMIT_MESSAGE, type GitignoreCommitResult, type GitignoreGitState } from "./git.ts";
 import { EXECUTORS, THINKING_LEVELS, isRecord, type ChainConfig } from "./config.ts";
 import { WEEKDAYS, resolveGlobalConfig, serializeGlobalConfig, type GlobalConfig } from "./global-config.ts";
 import {
@@ -451,6 +452,10 @@ export const specsElsewhereNotice = (specsDir: string): string =>
 export const existingSpecIds = (summary: SpecsFolderSummary): string[] =>
   [...summary.withMetadata, ...summary.withoutMetadata, ...summary.invalid].filter(isValidId).sort();
 
+/** Spec files that "mark the existing files as done" cannot record: their name is not a valid id, so they stay invalid. */
+export const specFilesWithInvalidName = (summary: SpecsFolderSummary): number =>
+  specCount(summary) - existingSpecIds(summary).length;
+
 export const EXISTING_AT_SETUP = "existing at setup";
 
 /** Records the items as `done` with the reason "existing at setup". Items that already have a state keep it. */
@@ -486,6 +491,37 @@ export function hasGitignoreEntry(text: string | null, configDir: string): boole
   const entry = gitignoreEntry(configDir);
   const accepted = new Set([entry, entry.slice(0, -1), `/${entry}`, `/${entry.slice(0, -1)}`]);
   return (text ?? "").split(/\r?\n/).some((line) => accepted.has(line.trim()));
+}
+
+/** What the setup does with `.gitignore`: leave it, add the chain line, or add the line and commit `.gitignore` alone. */
+export type GitignoreChoice = "leave" | "add" | "add_and_commit";
+
+/**
+ * The `.gitignore` question. Leaving the file comes first, so Enter changes nothing. Committing is offered only in a
+ * git work tree where `.gitignore` had no uncommitted changes before the setup: the commit then holds the chain line
+ * alone.
+ */
+export function gitignoreQuestion(
+  configDir: string,
+  git: GitignoreGitState,
+): { readonly title: string; readonly choices: readonly { readonly choice: GitignoreChoice; readonly label: string }[] } {
+  const entry = gitignoreEntry(configDir);
+  const notOffered: Record<GitignoreGitState, string | undefined> = {
+    clean: undefined,
+    dirty: "Committing it from here is not offered: .gitignore already has uncommitted changes.",
+    no_git: "Committing it from here is not offered: the project is not in a git repository.",
+  };
+  const title = [
+    `${entry} holds local files (state, logs, drafts and lock). Add it to .gitignore?`,
+    "A changed .gitignore must be committed before the chain starts.",
+    ...(notOffered[git] ? [notOffered[git]] : []),
+  ].join("\n");
+  const choices: { choice: GitignoreChoice; label: string }[] = [
+    { choice: "leave", label: "Leave .gitignore as it is" },
+    { choice: "add", label: "Add the line" },
+  ];
+  if (git === "clean") choices.push({ choice: "add_and_commit", label: "Add the line and commit it" });
+  return { title, choices };
 }
 
 /** `.gitignore` with the chain entry appended; the existing lines are kept as they are. */
@@ -564,24 +600,49 @@ export interface SetupPlan {
   readonly config: ChainConfig;
   /** Spec ids recorded as done with the reason "existing at setup". */
   readonly markDone: readonly string[];
+  /** Spec files left out of `markDone` because their name is not a valid id: they stay invalid. */
+  readonly markDoneSkipped: number;
   /** Written to the global file when set (it was missing). */
   readonly globalConfig?: GlobalConfig;
-  readonly addGitignoreEntry: boolean;
+  readonly gitignore: GitignoreChoice;
 }
+
+/** The summary line of "mark the existing files as done"; undefined when the choice was not taken. */
+export function markDoneSummary(recorded: number, skipped: number, stateFile: string): string | undefined {
+  if (recorded === 0 && skipped === 0) return undefined;
+  if (skipped === 0) return `${recorded} existing spec(s) recorded as done in ${stateFile}`;
+  const one = skipped === 1;
+  return [
+    `Existing specs recorded as done in ${stateFile}: ${recorded} of ${recorded + skipped} files;`,
+    `${skipped} ${one ? "file has" : "files have"} a name that is not a valid id and ${one ? "stays" : "stay"} invalid`,
+  ].join(" ");
+}
+
+const gitignoreSummary = (choice: GitignoreChoice, configDir: string): string | undefined => {
+  const add = `.gitignore: add ${gitignoreEntry(configDir)}`;
+  switch (choice) {
+    case "leave":
+      return undefined;
+    case "add":
+      return `${add} (not committed: the chain does not start until .gitignore is committed)`;
+    case "add_and_commit":
+      return `${add} and commit .gitignore alone ("${GITIGNORE_COMMIT_MESSAGE}")`;
+  }
+};
 
 /** Lines of the summary shown before the setup writes anything. */
 export function setupSummary(plan: SetupPlan, paths: ChainPaths, context: QuestionContext, globalFile: string): string[] {
   const { config } = plan;
   const reset = plan.globalConfig?.quotaWeeklyReset;
+  const markDone = markDoneSummary(plan.markDone.length, plan.markDoneSkipped, posix.join(paths.configDir, "chain", "state.json"));
+  const gitignore = gitignoreSummary(plan.gitignore, paths.configDir);
   return [
     `${posix.join(paths.configDir, "chain.json")}:`,
     ...configSummary(config, context).map((line) => `  ${line}`),
     `${config.specsDir}/README.md (guide) and ${config.specsDir}/_template.md (template), unless they already exist`,
     `${config.backlog}, generated from the specs`,
-    ...(plan.markDone.length > 0
-      ? [`${plan.markDone.length} existing spec(s) recorded as done in ${posix.join(paths.configDir, "chain", "state.json")}`]
-      : []),
-    ...(plan.addGitignoreEntry ? [`.gitignore: add ${gitignoreEntry(paths.configDir)}`] : []),
+    ...(markDone ? [markDone] : []),
+    ...(gitignore ? [gitignore] : []),
     ...(plan.globalConfig
       ? [`${globalFile}: weekly quota reset ${reset ? `${reset.day} ${reset.time} ${reset.timezone}` : "none"}`]
       : []),
@@ -620,7 +681,7 @@ export async function applySetup(
   const specs = await loadSpecs(fs, specsDir);
   await regenerateBacklog(fs, paths, { config: plan.config, ...specs, state: nextState });
 
-  if (plan.addGitignoreEntry) {
+  if (plan.gitignore !== "leave") {
     const gitignorePath = join(paths.root, ".gitignore");
     const text = await fs.readText(gitignorePath);
     if (!hasGitignoreEntry(text, paths.configDir)) await writeAtomic(fs, gitignorePath, withGitignoreEntry(text, paths.configDir));
@@ -628,4 +689,63 @@ export async function applySetup(
 
   await writeAtomic(fs, configPath(paths), serializeConfig(plan.config));
   return { ok: true };
+}
+
+/** How a setup ended: the project is initialized, initialized with `.gitignore` changed and not committed, or not. */
+export type SetupOutcome = "initialized" | "gitignore_uncommitted" | "not_initialized";
+
+const COMMIT_GITIGNORE_COMMAND = `git add .gitignore && git commit -m "${GITIGNORE_COMMIT_MESSAGE}" -- .gitignore`;
+
+/**
+ * The message at the end of a setup that wrote its files. `commit` is the result of committing `.gitignore`, when the
+ * operator chose it. The chain needs a clean working tree, so a `.gitignore` left changed keeps it from starting.
+ */
+export function setupDoneReport(
+  configFile: string,
+  specsDir: string,
+  gitignore: GitignoreChoice,
+  commit: GitignoreCommitResult | undefined,
+): { readonly level: "info" | "warning"; readonly message: string; readonly outcome: SetupOutcome } {
+  const done = `backlog-chain is set up: settings in ${configFile}, specs in ${specsDir}`;
+  if (gitignore === "leave") return { level: "info", message: done, outcome: "initialized" };
+  if (commit?.ok) {
+    const where = commit.branch === undefined ? "on a detached HEAD" : `on branch ${commit.branch}`;
+    return { level: "info", message: `${done}; .gitignore committed ${where}`, outcome: "initialized" };
+  }
+  if (commit) {
+    return {
+      level: "warning",
+      message: [
+        `${done}. The line was added to .gitignore but not committed (${commit.error}).`,
+        `Fix the cause (a hook, a missing git identity), then commit it: ${COMMIT_GITIGNORE_COMMAND}.`,
+        "The chain does not start until .gitignore is committed.",
+      ].join(" "),
+      outcome: "gitignore_uncommitted",
+    };
+  }
+  return {
+    level: "info",
+    message: `${done}; .gitignore changed: commit it (${COMMIT_GITIGNORE_COMMAND}), the chain does not start until it is committed`,
+    outcome: "gitignore_uncommitted",
+  };
+}
+
+/** Why a chain command that ran the setup from its dialog does not go on. */
+export const GITIGNORE_UNCOMMITTED_MESSAGE =
+  "Chain not started: .gitignore was changed by the setup and is not committed. Commit it, then run /backlog-chain-start.";
+
+/** Reported when a command the chain dispatched itself finds the project no longer initialized. */
+export const NO_LONGER_INITIALIZED_MESSAGE =
+  "The project is no longer initialized: the chain stopped. Run /backlog-chain-setup.";
+
+/**
+ * What a chain command does in a project that is not initialized. One the chain dispatched itself (a listening
+ * wake-up, the next step after a batch) may run with nobody at the keyboard: it stops the chain without a dialog.
+ * One typed by hand offers the setup, or only reports it without a UI.
+ */
+export type NotInitializedAction = "stop_chain" | "offer_setup" | "report";
+
+export function notInitializedAction(dispatchedByChain: boolean, hasUI: boolean): NotInitializedAction {
+  if (dispatchedByChain) return "stop_chain";
+  return hasUI ? "offer_setup" : "report";
 }

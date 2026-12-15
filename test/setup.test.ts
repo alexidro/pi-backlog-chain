@@ -6,6 +6,8 @@ import { parseItem } from "../src/item.ts";
 import {
   BACKLOG_FILE_CHOICES,
   BACKLOG_QUESTIONNAIRE,
+  GITIGNORE_UNCOMMITTED_MESSAGE,
+  NO_LONGER_INITIALIZED_MESSAGE,
   CONFIG_QUESTIONNAIRE,
   CONFIG_QUESTIONS,
   EXISTING_AT_SETUP,
@@ -21,17 +23,22 @@ import {
   configSummary,
   existingSpecIds,
   foreignBacklogMessage,
+  gitignoreQuestion,
   globalConfigFromDraft,
   globalDraft,
   hasGitignoreEntry,
   isFinished,
   isForeignBacklog,
+  markDoneSummary,
   markExistingDone,
+  notInitializedAction,
   promptFor,
   readSpecsFolder,
   serializeConfig,
+  setupDoneReport,
   setupSummary,
   specCount,
+  specFilesWithInvalidName,
   specsElsewhereNotice,
   specsFolderTitle,
   startQuestionnaire,
@@ -414,6 +421,11 @@ describe("summarizeSpecsFolder", () => {
   it("marks as done only the files whose name is a valid id", () => {
     expect(existingSpecIds({ withMetadata: ["B"], withoutMetadata: ["A"], invalid: ["C", "bad name"] })).toEqual(["A", "B", "C"]);
   });
+
+  it("counts the files that cannot be marked as done because their name is not a valid id", () => {
+    expect(specFilesWithInvalidName({ withMetadata: ["B"], withoutMetadata: ["A"], invalid: ["C", "bad name"] })).toBe(1);
+    expect(specFilesWithInvalidName({ withMetadata: ["B"], withoutMetadata: [], invalid: [] })).toBe(0);
+  });
 });
 
 describe("readSpecsFolder", () => {
@@ -550,7 +562,7 @@ describe("guide and template", () => {
 });
 
 describe("setupSummary", () => {
-  const plan: SetupPlan = { config: DEFAULT_CONFIG, markDone: [], addGitignoreEntry: false };
+  const plan: SetupPlan = { config: DEFAULT_CONFIG, markDone: [], markDoneSkipped: 0, gitignore: "leave" };
 
   it("lists the settings and the files to create", () => {
     const lines = setupSummary(plan, paths, context, GLOBAL);
@@ -567,7 +579,7 @@ describe("setupSummary", () => {
       {
         ...plan,
         markDone: ["A", "B"],
-        addGitignoreEntry: true,
+        gitignore: "add",
         globalConfig: { quotaWeeklyReset: { day: "monday", time: "09:00", timezone: "UTC" } },
       },
       paths,
@@ -576,13 +588,146 @@ describe("setupSummary", () => {
     );
 
     expect(lines).toContain("2 existing spec(s) recorded as done in .pi/chain/state.json");
-    expect(lines).toContain(".gitignore: add .pi/chain/");
+    expect(lines).toContain(".gitignore: add .pi/chain/ (not committed: the chain does not start until .gitignore is committed)");
     expect(lines).toContain(`${GLOBAL}: weekly quota reset monday 09:00 UTC`);
+  });
+
+  it("says which spec files are not recorded as done", () => {
+    const lines = setupSummary({ ...plan, markDone: ["A"], markDoneSkipped: 1 }, paths, context, GLOBAL);
+
+    expect(lines).toContain(
+      "Existing specs recorded as done in .pi/chain/state.json: 1 of 2 files; 1 file has a name that is not a valid id and stays invalid",
+    );
+  });
+
+  it("says the .gitignore commit holds .gitignore alone", () => {
+    const lines = setupSummary({ ...plan, gitignore: "add_and_commit" }, paths, context, GLOBAL);
+
+    expect(lines).toContain('.gitignore: add .pi/chain/ and commit .gitignore alone ("Ignore backlog-chain local files")');
+  });
+});
+
+describe("markDoneSummary", () => {
+  const STATE_FILE = ".pi/chain/state.json";
+
+  it("is undefined when nothing is marked as done", () => {
+    expect(markDoneSummary(0, 0, STATE_FILE)).toBeUndefined();
+  });
+
+  it("counts the recorded files when every name is a valid id", () => {
+    expect(markDoneSummary(10, 0, STATE_FILE)).toBe("10 existing spec(s) recorded as done in .pi/chain/state.json");
+  });
+
+  it("names how many files stay invalid, singular and plural", () => {
+    expect(markDoneSummary(9, 1, STATE_FILE)).toBe(
+      "Existing specs recorded as done in .pi/chain/state.json: 9 of 10 files; 1 file has a name that is not a valid id and stays invalid",
+    );
+    expect(markDoneSummary(0, 2, STATE_FILE)).toBe(
+      "Existing specs recorded as done in .pi/chain/state.json: 0 of 2 files; 2 files have a name that is not a valid id and stay invalid",
+    );
+  });
+});
+
+describe("gitignoreQuestion", () => {
+  it("offers leave first, add, then add and commit when .gitignore was clean", () => {
+    const question = gitignoreQuestion(".pi", "clean");
+
+    expect(question.choices).toEqual([
+      { choice: "leave", label: "Leave .gitignore as it is" },
+      { choice: "add", label: "Add the line" },
+      { choice: "add_and_commit", label: "Add the line and commit it" },
+    ]);
+    expect(question.title).toBe(
+      [
+        ".pi/chain/ holds local files (state, logs, drafts and lock). Add it to .gitignore?",
+        "A changed .gitignore must be committed before the chain starts.",
+      ].join("\n"),
+    );
+  });
+
+  it.each([
+    ["dirty", ".gitignore already has uncommitted changes"],
+    ["no_git", "the project is not in a git repository"],
+  ] as const)("does not offer the commit when git reports %s, and says why", (git, why) => {
+    const question = gitignoreQuestion(".pi", git);
+
+    expect(question.choices.map((entry) => entry.choice)).toEqual(["leave", "add"]);
+    expect(question.title).toContain(`Committing it from here is not offered: ${why}.`);
+  });
+});
+
+describe("setupDoneReport", () => {
+  const done = "backlog-chain is set up: settings in .pi/chain.json, specs in docs/specs";
+  const COMMIT = 'git add .gitignore && git commit -m "Ignore backlog-chain local files" -- .gitignore';
+
+  it("reports the setup alone when .gitignore is left as it is", () => {
+    expect(setupDoneReport(".pi/chain.json", "docs/specs", "leave", undefined)).toEqual({
+      level: "info",
+      message: done,
+      outcome: "initialized",
+    });
+  });
+
+  it("names the branch of the .gitignore commit", () => {
+    expect(setupDoneReport(".pi/chain.json", "docs/specs", "add_and_commit", { ok: true, branch: "main" })).toEqual({
+      level: "info",
+      message: `${done}; .gitignore committed on branch main`,
+      outcome: "initialized",
+    });
+    expect(setupDoneReport(".pi/chain.json", "docs/specs", "add_and_commit", { ok: true }).message).toBe(
+      `${done}; .gitignore committed on a detached HEAD`,
+    );
+  });
+
+  it("says the chain does not start when .gitignore is changed but not committed", () => {
+    expect(setupDoneReport(".pi/chain.json", "docs/specs", "add", undefined)).toEqual({
+      level: "info",
+      message: `${done}; .gitignore changed: commit it (${COMMIT}), the chain does not start until it is committed`,
+      outcome: "gitignore_uncommitted",
+    });
+  });
+
+  it("keeps the setup complete when the commit fails, and says what to do", () => {
+    const result = setupDoneReport(".pi/chain.json", "docs/specs", "add_and_commit", {
+      ok: false,
+      error: "git commit failed: lint failed",
+    });
+
+    expect(result).toEqual({
+      level: "warning",
+      message: [
+        `${done}. The line was added to .gitignore but not committed (git commit failed: lint failed).`,
+        `Fix the cause (a hook, a missing git identity), then commit it: ${COMMIT}.`,
+        "The chain does not start until .gitignore is committed.",
+      ].join(" "),
+      outcome: "gitignore_uncommitted",
+    });
+  });
+
+  it("stops a chain command that ran the setup with the reason", () => {
+    expect(GITIGNORE_UNCOMMITTED_MESSAGE).toBe(
+      "Chain not started: .gitignore was changed by the setup and is not committed. Commit it, then run /backlog-chain-start.",
+    );
+  });
+});
+
+describe("notInitializedAction", () => {
+  it("stops the chain without a dialog when the chain dispatched the command itself", () => {
+    expect(notInitializedAction(true, true)).toBe("stop_chain");
+    expect(notInitializedAction(true, false)).toBe("stop_chain");
+    expect(NO_LONGER_INITIALIZED_MESSAGE).toBe(
+      "The project is no longer initialized: the chain stopped. Run /backlog-chain-setup.",
+    );
+  });
+
+  it("offers the setup for a command typed by hand, or only reports it without a UI", () => {
+    expect(notInitializedAction(false, true)).toBe("offer_setup");
+    expect(notInitializedAction(false, false)).toBe("report");
   });
 });
 
 describe("applySetup", () => {
-  const plan: SetupPlan = { config: DEFAULT_CONFIG, markDone: [], addGitignoreEntry: false };
+  const plan: SetupPlan = { config: DEFAULT_CONFIG, markDone: [], markDoneSkipped: 0, gitignore: "leave" };
 
   it("writes the guide, the template and the backlog, then chain.json last; no state or global file", async () => {
     const { fs, files, ops } = memoryFs({ "/project/docs/specs/A.md": spec("size: S") });
@@ -656,7 +801,7 @@ describe("applySetup", () => {
     const { fs, files, ops } = memoryFs({ "/project/backlog.md": "# My backlog\n" });
     const globalConfig = { quotaWeeklyReset: { day: "monday" as const, time: "09:00", timezone: "UTC" } };
 
-    const result = await applySetup(fs, paths, { ...plan, markDone: ["A"], addGitignoreEntry: true, globalConfig }, GLOBAL, NOW);
+    const result = await applySetup(fs, paths, { ...plan, markDone: ["A"], gitignore: "add", globalConfig }, GLOBAL, NOW);
 
     expect(result).toEqual({ ok: false, errors: [foreignBacklogMessage("backlog.md")] });
     expect(ops).toEqual([]);
@@ -677,16 +822,24 @@ describe("applySetup", () => {
     const { fs, files } = memoryFs({ "/project/.gitignore": "node_modules/\n" });
     const globalConfig = { quotaWeeklyReset: { day: "monday" as const, time: "09:00", timezone: "UTC" } };
 
-    await applySetup(fs, paths, { ...plan, addGitignoreEntry: true, globalConfig }, GLOBAL, NOW);
+    await applySetup(fs, paths, { ...plan, gitignore: "add", globalConfig }, GLOBAL, NOW);
 
     expect(JSON.parse(files.get(GLOBAL) ?? "")).toEqual(globalConfig);
     expect(files.get("/project/.gitignore")).toBe("node_modules/\n.pi/chain/\n");
   });
 
+  it("writes the .gitignore entry when it is to be committed too", async () => {
+    const { fs, files } = memoryFs();
+
+    await applySetup(fs, paths, { ...plan, gitignore: "add_and_commit" }, GLOBAL, NOW);
+
+    expect(files.get("/project/.gitignore")).toBe(".pi/chain/\n");
+  });
+
   it("does not add the .gitignore entry twice", async () => {
     const { fs, ops } = memoryFs({ "/project/.gitignore": ".pi/chain/\n" });
 
-    await applySetup(fs, paths, { ...plan, addGitignoreEntry: true }, GLOBAL, NOW);
+    await applySetup(fs, paths, { ...plan, gitignore: "add" }, GLOBAL, NOW);
 
     expect(ops.some((op) => op.op === "rename" && op.to === "/project/.gitignore")).toBe(false);
   });
