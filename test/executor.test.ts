@@ -7,6 +7,7 @@ import {
   closingRules,
   directExecutor,
   kickoffValues,
+  previousAttempts,
   renderTemplate,
   resolveExecutor,
   type ExecutorAdapter,
@@ -139,6 +140,69 @@ describe("directExecutor", () => {
     expect(text).toContain(kickoffValues(input()).SPECS);
     expect(text).toContain(closingRules(batch));
   });
+
+  it.each(MODES)("puts the previous attempts of the shipped %s template between the specs and the rules", (mode) => {
+    const previous = new Map([
+      ["DOC-1", { status: "failed" as const, attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z", findings: ["typo left"] }],
+    ]);
+    const values = kickoffValues(input({ previous }));
+    const text = directExecutor.kickoff(input({ template: SHIPPED_TEMPLATES[mode], previous }));
+
+    expect(text).toContain(`</spec>\n\n${values.PREVIOUS_ATTEMPTS}## Closing rules`);
+  });
+
+  it.each(MODES)("leaves no gap in the shipped %s template without previous attempts", (mode) => {
+    const text = directExecutor.kickoff(input({ template: SHIPPED_TEMPLATES[mode] }));
+
+    expect(text).toContain("</spec>\n\n## Closing rules");
+  });
+});
+
+describe("previousAttempts", () => {
+  const T0 = "2026-12-11T19:30:00.000Z";
+
+  it("is empty without earlier attempts or with nothing to report from them", () => {
+    expect(previousAttempts(input())).toBe("");
+    expect(
+      previousAttempts(input({ previous: new Map([["DOC-1", { status: "failed", attempts: 1, updatedAt: T0, reason: "x" }]]) })),
+    ).toBe("");
+  });
+
+  it("lists the reason, the saved branch and the findings of each item, in batch order", () => {
+    const previous = new Map([
+      [
+        "DOC-2",
+        {
+          status: "failed" as const,
+          attempts: 2,
+          updatedAt: T0,
+          reason: "final review requested changes: intro too long",
+          findings: ["intro too long", "Test output:\nline one\nline two"],
+          failedBranch: "chain/failed/DOC-2-2",
+        },
+      ],
+      ["DOC-1", { status: "blocked_decision" as const, attempts: 1, updatedAt: T0, failedBranch: "chain/failed/DOC-1-1" }],
+    ]);
+
+    expect(previousAttempts(input({ previous }))).toBe(
+      [
+        "## Previous attempts",
+        "",
+        "Earlier attempts at these items were not accepted. Address every finding this time.",
+        "",
+        "- DOC-1, attempt 1, ended as `blocked_decision`",
+        "  - Its changes are saved on the branch `chain/failed/DOC-1-1`; the working tree does not contain them.",
+        "- DOC-2, attempt 2, ended as `failed`: final review requested changes: intro too long",
+        "  - Its changes are saved on the branch `chain/failed/DOC-2-2`; the working tree does not contain them.",
+        "  - Finding: intro too long",
+        "  - Finding: Test output:",
+        "    line one",
+        "    line two",
+        "",
+        "",
+      ].join("\n"),
+    );
+  });
 });
 
 describe("closingRules", () => {
@@ -158,6 +222,12 @@ describe("closingRules", () => {
 
   it("says a done report with manual checks is recorded as built_awaiting_check", () => {
     expect(rules).toContain("A `done` report that lists manual checks is recorded as `built_awaiting_check`.");
+  });
+
+  it("says the extension verifies, commits or saves and resets, and that rejected items are not retried", () => {
+    expect(rules).toContain("the extension runs the tests and an independent review, then commits the item");
+    expect(rules).toContain("its changes are saved on a branch and the working tree is reset to the last commit");
+    expect(rules).toContain("do not retry that item in this session");
   });
 
   it("forbids commits and work outside the batch", () => {

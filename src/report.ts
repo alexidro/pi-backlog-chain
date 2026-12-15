@@ -1,5 +1,5 @@
 import type { SessionMarker } from "./marker.ts";
-import { clearItemState, setItemState, type ChainState, type StoredStatus } from "./state.ts";
+import { clearItemState, setItemState, type ChainState, type ItemState, type StoredStatus } from "./state.ts";
 
 /** Statuses a session may report for an item. `in_progress` is set by the extension only. */
 export const REPORT_STATUSES = ["done", "built_awaiting_check", "blocked_decision", "failed"] as const;
@@ -128,6 +128,82 @@ export function applyReport(state: ChainState, report: ChainReport, manualCheck:
     ...(reason ? { reason } : {}),
   });
   return { ok: true, state: next, recorded };
+}
+
+/** Outcome of the extension's own verification of a report (see `verifyItem`). */
+export type ReportVerification =
+  | { readonly kind: "passed"; readonly commit: string }
+  | {
+      readonly kind: "failed";
+      readonly reason: string;
+      readonly findings: readonly string[];
+      readonly failedBranch?: string;
+    };
+
+/**
+ * Records a verified report, with one more attempt like `applyReport`: a passed verification keeps the recorded
+ * status and stores the commit; a failed one makes the attempt `failed`, with the reason, the findings for the next
+ * attempt and the branch holding the rejected changes.
+ */
+export function applyVerification(
+  state: ChainState,
+  report: ChainReport,
+  manualCheck: boolean,
+  verification: ReportVerification,
+  now: string,
+): ReportOutcome {
+  const outcome = applyReport(state, report, manualCheck, now);
+  if (!outcome.ok) return outcome;
+  const entry = outcome.state.items[report.item] as ItemState;
+  if (verification.kind === "passed") {
+    return { ...outcome, state: setItemState(outcome.state, report.item, { ...entry, commit: verification.commit }) };
+  }
+  const failed: ItemState = {
+    status: "failed",
+    reason: verification.reason,
+    attempts: entry.attempts,
+    updatedAt: now,
+    findings: verification.findings,
+    ...(verification.failedBranch ? { failedBranch: verification.failedBranch } : {}),
+  };
+  return { ok: true, state: setItemState(outcome.state, report.item, failed), recorded: "failed" };
+}
+
+/**
+ * What the agent reads after a report: what was recorded and, when the item was rejected or its changes were saved,
+ * where they went and that it must move on. `savedBranch` is the branch of an unverified (`blocked_decision`,
+ * `failed`) report's changes.
+ */
+export function reportResultText(
+  report: ChainReport,
+  recorded: StoredStatus,
+  verification: ReportVerification | undefined,
+  savedBranch: string | undefined,
+): string {
+  const recordedText = recorded === report.status ? recorded : `${recorded} (manual checks are pending)`;
+  const resetText = (branch: string) =>
+    `Its changes are saved on the branch ${branch} and the working tree was reset to the last commit.`;
+  if (verification?.kind === "passed") {
+    return `${report.item} passed verification: committed as ${verification.commit.slice(0, 12)} and recorded as ${recordedText}.`;
+  }
+  if (verification?.kind === "failed") {
+    const findings = verification.findings.map((finding) => `\n- ${finding}`).join("");
+    const saved = verification.failedBranch ? resetText(verification.failedBranch) : "There were no changes to save.";
+    return [
+      `${report.item} was rejected and recorded as a failed attempt: ${verification.reason}`,
+      ...(findings ? [`Findings:${findings}`] : []),
+      `${saved} Do not retry ${report.item} in this session: move on to the next item.`,
+    ].join("\n");
+  }
+  return `Recorded ${report.item} as ${recordedText}.${savedBranch ? ` ${resetText(savedBranch)}` : ""}`;
+}
+
+/** Stores on each item the branch that holds the changes of its last attempt. */
+export function withFailedBranch(state: ChainState, ids: readonly string[], branch: string): ChainState {
+  return ids.reduce((next, id) => {
+    const entry = next.items[id];
+    return entry ? setItemState(next, id, { ...entry, failedBranch: branch }) : next;
+  }, state);
 }
 
 /** Closes the given items that are still `in_progress` as failed attempts. `closed` lists them. */

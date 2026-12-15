@@ -16,15 +16,26 @@ import {
   readSpecTexts,
   regenerateBacklog,
   saveState,
+  writeAtomic,
   type ChainPaths,
   type LoadedChain,
   type Notice,
 } from "../../src/files.ts";
+import {
+  chainOwnedPaths,
+  checkRepository,
+  ensureCleanTree,
+  saveAndClean,
+  type GitExec,
+  type SaveResult,
+} from "../../src/git.ts";
 import { MARKER_TYPE, batchMarker, readMarker, type SessionMarker } from "../../src/marker.ts";
 import {
   MISSING_REPORT_REASON,
   REPORT_STATUSES,
   applyReport,
+  applyVerification,
+  reportResultText,
   closeBatch,
   closeLeftovers,
   currentBatch,
@@ -34,11 +45,26 @@ import {
   revertBatch,
   startBatch,
   validateBatchMember,
+  withFailedBranch,
+  type ChainReport,
   type ReportStatus,
+  type ReportVerification,
 } from "../../src/report.ts";
 import { selectBatch } from "../../src/selection.ts";
 import type { ChainState } from "../../src/state.ts";
 import { computeStatuses } from "../../src/status.ts";
+import {
+  REVIEW_TIMEOUT_MS,
+  TEST_TIMEOUT_MS,
+  reviewPolicy,
+  reviewerArgs,
+  reviewerPrompt,
+  reviewerVerdict,
+  testCommandArgs,
+  verifyItem,
+  type TestRun,
+  type Verdict,
+} from "../../src/verification.ts";
 
 const TEMPLATES_DIR = fileURLToPath(new URL("../../templates/", import.meta.url));
 const START_COMMAND = "/backlog-chain-start";
@@ -51,6 +77,12 @@ const files = nodeFileSystem(fsp);
 const now = () => new Date().toISOString();
 const chainPaths = (ctx: ExtensionContext): ChainPaths => ({ root: ctx.cwd, configDir: CONFIG_DIR_NAME });
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+/** Git commands are quick; the timeout only guards against one waiting for input (a signing prompt, a lock). */
+const GIT_TIMEOUT_MS = 2 * 60 * 1000;
+/** Reported statuses that mean "implemented": the extension verifies them before recording them. */
+const VERIFIED_STATUSES: ReadonlySet<ReportStatus> = new Set(["done", "built_awaiting_check"]);
+/** Folder of the test outputs, reviewer prompts and answers, under `<configDir>/chain/`. */
+const verificationDir = (paths: ChainPaths) => join(paths.configDir, "chain", "verification");
 
 const ChainReportParams = Type.Object({
   item: Type.String({ description: "Id of the batch item being reported" }),
@@ -163,6 +195,12 @@ async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
   offerResume(ctx, state);
 }
 
+/** A `chain_report` call aborted during verification: nothing is recorded and the chain is not stopped. */
+class AbortedReport extends Error {}
+
+const savedNote = (saved: SaveResult) =>
+  saved.kind === "saved" ? `; their changes are saved on ${saved.branch} and the working tree was reset` : "";
+
 export default function (pi: ExtensionAPI) {
   /** Marker of this session, read at session start; undefined in ordinary sessions. */
   let marker: SessionMarker | undefined;
@@ -187,6 +225,92 @@ export default function (pi: ExtensionAPI) {
     if (marker) showPaused(ctx);
   };
 
+  /** `git` in the project root, through `pi.exec`. A commit runs the hooks, which may run tests: it gets their timeout. */
+  const gitIn =
+    (cwd: string): GitExec =>
+    (args) =>
+      pi.exec("git", [...args], { cwd, timeout: args[0] === "commit" ? TEST_TIMEOUT_MS : GIT_TIMEOUT_MS });
+
+  const excludedPaths = (chain: LoadedChain, paths: ChainPaths) => chainOwnedPaths(chain.config, paths.configDir);
+
+  /**
+   * Runs the tests and the final reviewer for an item reported as implemented, then commits it or saves its changes
+   * on a failed branch (see `verifyItem`). Test outputs, reviewer prompts and answers go to the verification folder.
+   */
+  const verifyReport = async (
+    ctx: ExtensionContext,
+    paths: ChainPaths,
+    chain: LoadedChain,
+    params: ChainReport,
+    attempt: number,
+    signal: AbortSignal | undefined,
+  ) => {
+    const { config } = chain;
+    const executor = resolveExecutor(config.executor);
+    const policy = reviewPolicy(config.review, executor.ok ? executor.adapter.name : "direct");
+    if (policy.warning) report(ctx, { level: "warning", message: policy.warning });
+    const verificationFile = (name: string) => join(paths.root, verificationDir(paths), `${params.item}-${attempt}-${name}`);
+    const spec = (await readSpecTexts(files, paths, config.specsDir, [params.item])).get(params.item);
+
+    const runTests = async (): Promise<TestRun> => {
+      const { command, args } = testCommandArgs(config.testCommand);
+      const result = await pi.exec(command, args, { cwd: ctx.cwd, signal, timeout: TEST_TIMEOUT_MS });
+      const output = [result.stdout, result.stderr].filter((text) => text.trim() !== "").join("\n");
+      await writeAtomic(files, verificationFile("tests.log"), output);
+      return { command: config.testCommand, code: result.code, killed: result.killed, output };
+    };
+
+    let review: ((diff: string, test: TestRun) => Promise<Verdict>) | undefined;
+    if (policy.enabled) {
+      const templatePath = join(TEMPLATES_DIR, "review.md");
+      const template = await files.readText(templatePath);
+      if (template === null) throw new Error(`review template not found: ${templatePath}`);
+      review = async (diff, test) => {
+        // pi.exec has no stdin and a single argument is limited in size: the prompt travels as an `@file` attachment.
+        const promptFile = verificationFile("review.md");
+        const prompt = reviewerPrompt(template, { id: params.item, spec: spec ?? "(spec file not found)", diff, test });
+        await writeAtomic(files, promptFile, prompt);
+        const run = await pi.exec("pi", reviewerArgs(config.review, promptFile), {
+          cwd: ctx.cwd,
+          signal,
+          timeout: REVIEW_TIMEOUT_MS,
+        });
+        const answer = run.stderr.trim() === "" ? run.stdout : `${run.stdout}\n\n--- stderr ---\n${run.stderr}`;
+        await writeAtomic(files, verificationFile("review-answer.md"), answer);
+        return reviewerVerdict(run);
+      };
+    }
+
+    return verifyItem(
+      { id: params.item, summary: params.summary, attempt },
+      {
+        git: gitIn(ctx.cwd),
+        excluded: excludedPaths(chain, paths),
+        runTests,
+        ...(review ? { review } : {}),
+        aborted: () => signal?.aborted ?? false,
+      },
+    );
+  };
+
+  /**
+   * Saves the changes left in the tree by failed attempts, then cleans it. The items share one tree, so the changes
+   * are saved once, under the first item's id and attempt, and every item records that branch.
+   */
+  const saveFailedChanges = async (
+    ctx: ExtensionContext,
+    paths: ChainPaths,
+    chain: LoadedChain,
+    state: ChainState,
+    ids: readonly string[],
+  ): Promise<{ readonly state: ChainState; readonly saved: SaveResult }> => {
+    const [first] = ids;
+    if (first === undefined) return { state, saved: { kind: "clean" } };
+    const attempt = state.items[first]?.attempts ?? 1;
+    const saved = await saveAndClean(gitIn(ctx.cwd), excludedPaths(chain, paths), first, attempt);
+    return { state: saved.kind === "saved" ? withFailedBranch(state, ids, saved.branch) : state, saved };
+  };
+
   const registerChainReport = (batchItems: readonly string[]) =>
     pi.registerTool({
       name: "chain_report",
@@ -199,33 +323,69 @@ export default function (pi: ExtensionAPI) {
       ],
       parameters: ChainReportParams,
       executionMode: "sequential",
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const member = validateBatchMember(batchItems, params.item);
         if (!member.ok) throw new Error(member.error);
         const paths = chainPaths(ctx);
         const chain = await loadOrThrow(paths);
         const manualCheck = chain.items.find((item) => item.id === params.item)?.manualCheck ?? false;
-        const outcome = applyReport(chain.state, params, manualCheck, now());
+        // Validates the report and numbers the attempt; nothing is written until verification ends, so the item
+        // stays in_progress meanwhile and a crash leaves it to the leftover handling.
+        const preview = applyReport(chain.state, params, manualCheck, now());
+        if (!preview.ok) throw new Error(preview.error);
+        const attempt = preview.state.items[params.item]?.attempts ?? 1;
+
+        let verification: ReportVerification | undefined;
+        let saved: SaveResult = { kind: "clean" };
+        try {
+          if (VERIFIED_STATUSES.has(params.status)) {
+            const result = await verifyReport(ctx, paths, chain, params, attempt, signal);
+            if (result.kind === "aborted") {
+              throw new AbortedReport(
+                `verification of ${params.item} was aborted: nothing recorded, the working tree is left as it is`,
+              );
+            }
+            verification = result;
+          } else {
+            saved = (await saveFailedChanges(ctx, paths, chain, preview.state, [params.item])).saved;
+          }
+        } catch (error) {
+          if (error instanceof AbortedReport) throw error;
+          stopChain(ctx, `${params.item} could not be verified or saved: ${errorText(error)}`);
+          throw new Error(`${errorText(error)}. The chain is stopped: end your turn now without further changes.`);
+        }
+
+        // Verification can take minutes: record on the state as it is now.
+        const fresh = await loadOrThrow(paths);
+        const outcome = verification
+          ? applyVerification(fresh.state, params, manualCheck, verification, now())
+          : applyReport(fresh.state, params, manualCheck, now());
         if (!outcome.ok) throw new Error(outcome.error);
-        await persist(paths, chain, outcome.state);
-        const remaining = batchItems.filter((id) => outcome.state.items[id]?.status === "in_progress");
-        const recorded =
-          outcome.recorded === params.status ? outcome.recorded : `${outcome.recorded} (manual checks are pending)`;
+        const state = saved.kind === "saved" ? withFailedBranch(outcome.state, [params.item], saved.branch) : outcome.state;
+        await persist(paths, fresh, state);
+
+        const remaining = batchItems.filter((id) => state.items[id]?.status === "in_progress");
         const next = remaining.length > 0 ? `Still to report: ${remaining.join(", ")}.` : "Every batch item is reported.";
+        const savedBranch = saved.kind === "saved" ? saved.branch : undefined;
+        const text = reportResultText(params, outcome.recorded, verification, savedBranch);
         return {
-          content: [{ type: "text", text: `Recorded ${params.item} as ${recorded}. ${next}` }],
+          content: [{ type: "text", text: `${text} ${next}` }],
           details: { item: params.item, recorded: outcome.recorded, remaining },
         };
       },
     });
 
-  /** Closes the items an earlier batch left `in_progress`; returns the chain with the new state. */
+  /** Closes the items an earlier batch left `in_progress` and saves their changes; returns the updated chain. */
   const closeLeftoverItems = async (ctx: ExtensionContext, paths: ChainPaths, chain: LoadedChain) => {
-    const { state, closed } = closeLeftovers(chain.state, leftoverSessionMarker, now());
-    if (closed.length === 0) return chain;
-    for (const reason of new Set(closed.map((entry) => entry.reason))) {
-      const ids = closed.filter((entry) => entry.reason === reason).map((entry) => entry.id);
-      report(ctx, { level: "warning", message: `${ids.join(", ")} closed as failed attempt(s): ${reason}` });
+    const closing = closeLeftovers(chain.state, leftoverSessionMarker, now());
+    if (closing.closed.length === 0) return chain;
+    const ids = closing.closed.map((entry) => entry.id);
+    // Saved before the state is written: if saving fails the items stay in_progress and the next start tries again.
+    const { state, saved } = await saveFailedChanges(ctx, paths, chain, closing.state, ids);
+    for (const reason of new Set(closing.closed.map((entry) => entry.reason))) {
+      const reasonIds = closing.closed.filter((entry) => entry.reason === reason).map((entry) => entry.id);
+      const message = `${reasonIds.join(", ")} closed as failed attempt(s): ${reason}${savedNote(saved)}`;
+      report(ctx, { level: "warning", message });
     }
     return persist(paths, chain, state);
   };
@@ -234,7 +394,11 @@ export default function (pi: ExtensionAPI) {
   const prepareNextBatch = async (ctx: ExtensionCommandContext) => {
     const paths = chainPaths(ctx);
     let chain = await loadOrThrow(paths);
+    await checkRepository(gitIn(ctx.cwd));
     chain = await closeLeftoverItems(ctx, paths, chain);
+    // After the leftovers are saved and cleaned: any change still there is not the chain's (a session that edited
+    // files after its last report, or the operator's own work) and would end up in the next item's commit.
+    await ensureCleanTree(gitIn(ctx.cwd), excludedPaths(chain, paths));
 
     const executor = resolveExecutor(chain.config.executor);
     if (!executor.ok) {
@@ -260,6 +424,7 @@ export default function (pi: ExtensionAPI) {
       specsDir: chain.config.specsDir,
       testCommand: chain.config.testCommand,
       template,
+      previous: new Map(ids.flatMap((id) => (chain.state.items[id] ? [[id, chain.state.items[id]] as const] : []))),
     });
 
     const previous = chain.state;
@@ -393,10 +558,15 @@ export default function (pi: ExtensionAPI) {
     try {
       const paths = chainPaths(ctx);
       const chain = await loadOrThrow(paths);
-      const { state, closed } = closeBatch(chain.state, ids, MISSING_REPORT_REASON, now());
-      if (closed.length > 0) {
+      const closing = closeBatch(chain.state, ids, MISSING_REPORT_REASON, now());
+      // Saved before the state is written: if saving fails the items stay in_progress and the chain stops.
+      const { state, saved } = await saveFailedChanges(ctx, paths, chain, closing.state, closing.closed);
+      if (closing.closed.length > 0) {
         await persist(paths, chain, state);
-        report(ctx, { level: "warning", message: `${closed.join(", ")} closed as failed attempt(s): ${MISSING_REPORT_REASON}` });
+        report(ctx, {
+          level: "warning",
+          message: `${closing.closed.join(", ")} closed as failed attempt(s): ${MISSING_REPORT_REASON}${savedNote(saved)}`,
+        });
       }
       // The kickoff never reached this session: the chain stopped there, an operator prompt must not resume it.
       if (kickoffFailed(state, ids)) {

@@ -1,5 +1,6 @@
 import type { Executor } from "./config.ts";
 import type { Item, Mode } from "./item.ts";
+import type { ItemState } from "./state.ts";
 
 /** What an executor needs to write the first message of a batch session. */
 export interface KickoffInput {
@@ -11,6 +12,8 @@ export interface KickoffInput {
   readonly testCommand: string;
   /** Text of the template at `templatePath(batchMode(batch))`. */
   readonly template: string;
+  /** State entries of the batch items before the batch started, by item id; used for the previous attempts. */
+  readonly previous?: ReadonlyMap<string, ItemState>;
 }
 
 /**
@@ -75,6 +78,35 @@ function specSections(input: KickoffInput): string {
 
 const code = (text: string) => `\`${text}\``;
 
+/**
+ * What the earlier attempts of the batch items left behind: the reason they did not pass, the findings to address
+ * and the branch with their changes. Items without a branch or findings are left out; empty when none has any.
+ */
+export function previousAttempts(input: KickoffInput): string {
+  const sections = input.batch.flatMap((item) => {
+    const entry = input.previous?.get(item.id);
+    if (!entry || (!entry.failedBranch && (entry.findings ?? []).length === 0)) return [];
+    const lines = [`- ${item.id}, attempt ${entry.attempts}, ended as ${code(entry.status)}${entry.reason ? `: ${entry.reason}` : ""}`];
+    if (entry.failedBranch) {
+      lines.push(`  - Its changes are saved on the branch ${code(entry.failedBranch)}; the working tree does not contain them.`);
+    }
+    for (const finding of entry.findings ?? []) {
+      lines.push(`  - Finding: ${finding.replace(/\n/g, "\n    ")}`);
+    }
+    return [lines.join("\n")];
+  });
+  if (sections.length === 0) return "";
+  return [
+    "## Previous attempts",
+    "",
+    "Earlier attempts at these items were not accepted. Address every finding this time.",
+    "",
+    ...sections,
+    "",
+    "",
+  ].join("\n");
+}
+
 /** The rules every batch session follows to close its items, whatever the executor and mode. */
 export function closingRules(batch: readonly Item[]): string {
   const ids = batch.map((item) => item.id).join(", ");
@@ -90,6 +122,7 @@ export function closingRules(batch: readonly Item[]): string {
     `- List every check the operator must do by hand in ${code("manual_checks")}, not only in the summary. A ${code("done")} report that lists manual checks is recorded as ${code("built_awaiting_check")}.`,
     `- Nobody answers questions during the session: when you need the operator, report ${code("blocked_decision")} instead of asking and waiting.`,
     "- Do not commit, stage or push: the chain extension handles commits. Leave your changes in the working tree.",
+    `- After a ${code("done")} or ${code("built_awaiting_check")} report the extension runs the tests and an independent review, then commits the item. When it rejects the item, or the item is reported ${code("blocked_decision")} or ${code("failed")}, its changes are saved on a branch and the working tree is reset to the last commit: do not retry that item in this session, move on to the next one.`,
     "- Work only on the items of this batch: do not implement other items and do not edit their specs.",
     `- An item without a valid ${code("chain_report")} when the session ends counts as a failed attempt. After the last report, end your turn with a short summary: the extension then opens the next session.`,
   ].join("\n");
@@ -101,6 +134,7 @@ export function kickoffValues(input: KickoffInput): Record<string, string> {
     ITEM_IDS: input.batch.map((item) => item.id).join(", "),
     ITEMS: itemTable(input.batch),
     SPECS: specSections(input),
+    PREVIOUS_ATTEMPTS: previousAttempts(input),
     TEST_COMMAND: input.testCommand,
     CLOSING_RULES: closingRules(input.batch),
   };

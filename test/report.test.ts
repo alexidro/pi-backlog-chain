@@ -4,6 +4,7 @@ import {
   INTERRUPTED_REASON,
   MISSING_REPORT_REASON,
   applyReport,
+  applyVerification,
   closeBatch,
   closeLeftovers,
   currentBatch,
@@ -11,11 +12,14 @@ import {
   isLiveBatchSession,
   kickoffFailedReason,
   leftoverReason,
+  reportResultText,
   revertBatch,
   startBatch,
   validateBatchMember,
   validateReport,
+  withFailedBranch,
   type ChainReport,
+  type ReportVerification,
 } from "../src/report.ts";
 import { batchMarker } from "../src/marker.ts";
 import { EMPTY_STATE, setItemState } from "../src/state.ts";
@@ -194,6 +198,122 @@ describe("applyReport", () => {
       ok: false,
       error: "B is not an unreported item of the current batch (current batch: A)",
     });
+  });
+});
+
+describe("applyVerification", () => {
+  const verified = (report: ChainReport, verification: ReportVerification, manualCheck = false) => {
+    const outcome = applyVerification(inProgress(["A", "B"], 1), report, manualCheck, verification, NOW);
+    if (!outcome.ok) throw new Error(outcome.error);
+    return outcome;
+  };
+  const rejection: ReportVerification = {
+    kind: "failed",
+    reason: "final review requested changes: missing test",
+    findings: ["missing test", "wrong text"],
+    failedBranch: "chain/failed/A-2",
+  };
+
+  it("records a passed item with its commit and one more attempt", () => {
+    const outcome = verified(chainReport("A"), { kind: "passed", commit: "abc123" });
+
+    expect(outcome.recorded).toBe("done");
+    expect(outcome.state.items.A).toEqual({ status: "done", attempts: 2, updatedAt: NOW, commit: "abc123" });
+  });
+
+  it("keeps built_awaiting_check for a passed item with manual checks", () => {
+    const outcome = verified(chainReport("A"), { kind: "passed", commit: "abc123" }, true);
+
+    expect(outcome.recorded).toBe("built_awaiting_check");
+    expect(outcome.state.items.A).toMatchObject({ status: "built_awaiting_check", commit: "abc123", attempts: 2 });
+  });
+
+  it("records a rejected item as failed with the reason, the findings and the branch", () => {
+    const outcome = verified(chainReport("A", { status: "built_awaiting_check" }), rejection);
+
+    expect(outcome.recorded).toBe("failed");
+    expect(outcome.state.items.A).toEqual({
+      status: "failed",
+      reason: "final review requested changes: missing test",
+      attempts: 2,
+      updatedAt: NOW,
+      findings: ["missing test", "wrong text"],
+      failedBranch: "chain/failed/A-2",
+    });
+    expect(outcome.state.items.B?.status).toBe("in_progress");
+  });
+
+  it("records no branch when nothing was saved", () => {
+    const outcome = verified(chainReport("A"), { kind: "failed", reason: "no changes to commit", findings: [] });
+
+    expect(outcome.state.items.A).toEqual({ status: "failed", reason: "no changes to commit", attempts: 2, updatedAt: NOW, findings: [] });
+  });
+
+  it("refuses an item that is no longer in progress", () => {
+    const outcome = applyVerification(stateWith({ A: "done" }), chainReport("A"), false, rejection, NOW);
+
+    expect(outcome.ok).toBe(false);
+  });
+});
+
+describe("withFailedBranch", () => {
+  it("stores the branch on the given items only", () => {
+    const state = withFailedBranch(stateWith({ A: "failed", B: "failed", C: "failed" }), ["A", "B", "X"], "chain/failed/A-1");
+
+    expect(state.items.A?.failedBranch).toBe("chain/failed/A-1");
+    expect(state.items.B?.failedBranch).toBe("chain/failed/A-1");
+    expect(state.items.C?.failedBranch).toBeUndefined();
+    expect(state.items.X).toBeUndefined();
+  });
+});
+
+describe("reportResultText", () => {
+  it("names the commit of a passed item", () => {
+    expect(reportResultText(chainReport("A"), "done", { kind: "passed", commit: "0123456789abcdef" }, undefined)).toBe(
+      "A passed verification: committed as 0123456789ab and recorded as done.",
+    );
+  });
+
+  it("tells the agent that a rejected item is saved, reset and not to be retried", () => {
+    const verification: ReportVerification = {
+      kind: "failed",
+      reason: "final review requested changes: missing test",
+      findings: ["missing test", "wrong text"],
+      failedBranch: "chain/failed/A-2",
+    };
+
+    expect(reportResultText(chainReport("A"), "failed", verification, undefined)).toBe(
+      [
+        "A was rejected and recorded as a failed attempt: final review requested changes: missing test",
+        "Findings:",
+        "- missing test",
+        "- wrong text",
+        "Its changes are saved on the branch chain/failed/A-2 and the working tree was reset to the last commit. Do not retry A in this session: move on to the next item.",
+      ].join("\n"),
+    );
+  });
+
+  it("says when a rejected item had nothing to save", () => {
+    const text = reportResultText(chainReport("A"), "failed", { kind: "failed", reason: "no changes to commit", findings: [] }, undefined);
+
+    expect(text).toBe(
+      "A was rejected and recorded as a failed attempt: no changes to commit\nThere were no changes to save. Do not retry A in this session: move on to the next item.",
+    );
+  });
+
+  it("records an unverified report and where its changes went", () => {
+    const report = chainReport("A", { status: "blocked_decision" });
+
+    expect(reportResultText(report, "blocked_decision", undefined, undefined)).toBe("Recorded A as blocked_decision.");
+    expect(reportResultText(report, "blocked_decision", undefined, "chain/failed/A-1")).toBe(
+      "Recorded A as blocked_decision. Its changes are saved on the branch chain/failed/A-1 and the working tree was reset to the last commit.",
+    );
+  });
+
+  it("mentions pending manual checks", () => {
+    expect(reportResultText(chainReport("A"), "built_awaiting_check", { kind: "passed", commit: "abc" }, undefined)).toBe(
+      "A passed verification: committed as abc and recorded as built_awaiting_check (manual checks are pending).",
+    );
   });
 });
 

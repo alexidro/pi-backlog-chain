@@ -13,6 +13,33 @@ describe("parseState", () => {
     expect(parseState(raw)).toEqual({ ok: true, state: raw });
   });
 
+  it("accepts the branch and findings of a rejected attempt", () => {
+    const failed = {
+      status: "failed",
+      attempts: 2,
+      updatedAt: "2026-12-11T19:30:00.000Z",
+      reason: "final review requested changes",
+      failedBranch: "chain/failed/AUTH-1-2",
+      findings: ["missing test", "wrong error message"],
+    };
+    const raw = { version: 1, items: { "AUTH-1": failed } };
+
+    expect(parseState(raw)).toEqual({ ok: true, state: raw });
+  });
+
+  it("rejects a malformed branch or findings", () => {
+    const base = { status: "failed", attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z" };
+    const raw = {
+      version: 1,
+      items: { A: { ...base, failedBranch: 1, findings: "one" }, B: { ...base, findings: ["ok", 2] } },
+    };
+
+    expect(parseState(raw)).toEqual({
+      ok: false,
+      errors: ["A.failedBranch must be a string", "A.findings must be an array of strings", "B.findings must be an array of strings"],
+    });
+  });
+
   it.each([null, [], { version: 2, items: {} }, { version: 1 }, { version: 1, items: [] }])(
     "rejects a malformed root: %j",
     (raw) => {

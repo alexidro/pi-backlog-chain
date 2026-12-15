@@ -20,4 +20,4 @@ These are small or medium items with real code. Handle them one at a time, in or
 
 {{SPECS}}
 
-{{CLOSING_RULES}}
+{{PREVIOUS_ATTEMPTS}}{{CLOSING_RULES}}

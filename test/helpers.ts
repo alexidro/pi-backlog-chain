@@ -1,4 +1,5 @@
 import type { FileSystem } from "../src/files.ts";
+import type { GitExec, GitResult } from "../src/git.ts";
 import { ITEM_DEFAULTS, type Item } from "../src/item.ts";
 import type { ChainReport } from "../src/report.ts";
 import { EMPTY_STATE, setItemState, type ChainState, type StoredStatus } from "../src/state.ts";
@@ -80,4 +81,17 @@ export function memoryFs(
     },
   };
   return { fs, files, ops };
+}
+
+/**
+ * Scripted `GitExec`: every call is recorded in `calls`; `respond` returns the result of a call (merged over a
+ * successful empty one), undefined meaning success.
+ */
+export function fakeGit(respond: (args: readonly string[]) => Partial<GitResult> | undefined = () => undefined) {
+  const calls: string[][] = [];
+  const git: GitExec = async (args) => {
+    calls.push([...args]);
+    return { code: 0, stdout: "", stderr: "", ...respond(args) };
+  };
+  return { git, calls };
 }

@@ -20,4 +20,4 @@ This is a large or cross-cutting item. Plan before you change anything:
 
 {{SPECS}}
 
-{{CLOSING_RULES}}
+{{PREVIOUS_ATTEMPTS}}{{CLOSING_RULES}}

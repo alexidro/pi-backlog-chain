@@ -13,6 +13,10 @@ export interface ItemState {
   readonly updatedAt: string;
   /** Commit that closed the item. */
   readonly commit?: string;
+  /** Branch holding the changes of the last attempt that did not end in a commit. */
+  readonly failedBranch?: string;
+  /** Findings of the final review (or the tests) that rejected the last attempt. */
+  readonly findings?: readonly string[];
 }
 
 export interface ChainState {
@@ -42,8 +46,12 @@ function itemStateErrors(id: string, value: unknown): string[] {
   if (typeof value.updatedAt !== "string" || Number.isNaN(Date.parse(value.updatedAt))) {
     errors.push(`${id}.updatedAt must be an ISO timestamp`);
   }
-  for (const key of ["reason", "commit"] as const) {
+  for (const key of ["reason", "commit", "failedBranch"] as const) {
     if (value[key] !== undefined && typeof value[key] !== "string") errors.push(`${id}.${key} must be a string`);
+  }
+  const findings = value.findings;
+  if (findings !== undefined && !(Array.isArray(findings) && findings.every((entry) => typeof entry === "string"))) {
+    errors.push(`${id}.findings must be an array of strings`);
   }
   return errors;
 }

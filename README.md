@@ -3,7 +3,7 @@
 A [Pi](https://pi.dev) extension that works through a backlog of specs with dependencies, autonomously and for hours. It picks the next ready items, runs them in a fresh session, has the result checked by an independent reviewer and commits it. When an item needs the operator, its dependents are parked and the chain keeps going with everything else.
 
 > [!WARNING]
-> **Early development: not usable unattended yet.** `/backlog-chain-start` already runs batches of items in fresh sessions with the `direct` executor, but the extension does not yet run the tests, review the work or commit it: an item the session reports as done is accepted as is. See [Status](#status).
+> **Early development: not usable unattended yet.** `/backlog-chain-start` runs batches of items in fresh sessions with the `direct` executor, verifies each reported item (tests, final review) and commits it, but there are no automatic retries yet: a failed attempt is final. See [Status](#status).
 
 ## How it works
 
@@ -27,7 +27,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | Batch selection and session cycle (one fresh session per batch, `chain_report`) | Done |
 | `direct` executor | Done |
 | Interactive setup, `/backlog-chain-setup` and `/backlog-chain-config` | Planned |
-| Verification by the extension (tests, final reviewer) and one commit per item | Planned |
+| Verification by the extension (tests, final reviewer) and one commit per item | Done |
 | `pi-subagents` executor | Planned |
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Planned |
 | Listening mode, lock, control commands | Planned |
@@ -83,7 +83,8 @@ A missing `.pi/chain.json` means defaults, a missing specs folder means an empty
 2. It marks the batch `in_progress` in `state.json` and regenerates `backlog.md`.
 3. It opens a fresh, marked session and sends a kickoff prompt with the item specs, the instructions for the item mode and the closing rules.
 4. The session implements the items and reports each one with the `chain_report` tool: `item`, `status` (`done`, `built_awaiting_check`, `blocked_decision` or `failed`), `summary`, `decisions`, `manual_checks`, `open_questions` and `files`, all mandatory. A report is rejected for an item outside the batch or already reported. A `done` report becomes `built_awaiting_check` when the spec has `manual_check: true` or the report lists manual checks.
-5. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the session dispatches `/backlog-chain-next` for the next batch.
+5. A report of `done` (or `built_awaiting_check`) is verified before it is recorded, see [Verification and commits](#verification-and-commits).
+6. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the session dispatches `/backlog-chain-next` for the next batch.
 
 The chain stops with a "Chain stopped" message when no item is ready. Before selecting a batch, `/backlog-chain-start` closes the items still `in_progress` as failed attempts.
 
@@ -92,7 +93,25 @@ The chain stops with a "Chain stopped" message when no item is ready. Before sel
 - **After a crash:** if Pi stops while items are `in_progress`, the next time `pi` starts in the project it warns that the chain was interrupted and pre-fills the editor with `/backlog-chain-start`; press Enter to resume. The chain never restarts by itself. Those items are closed as failed attempts ("interrupted: the chain stopped before the item was reported").
 - **Reopened chain sessions:** a chain session reopened with `pi -c`, `/resume` or `/fork` keeps the title, the grey status and `chain_report`, but writing to the agent there does not continue the chain; run `/backlog-chain-start` to resume. Its leftover items are closed as interrupted.
 - **Executor:** only `direct` is available: the chain session implements the items itself. `executor: "auto"` uses it; `"pi-subagents"` stops the chain with an error until that executor is supported.
-- **Not yet:** the extension does not run `testCommand`, start the final reviewer or commit. Until then a `done` report is recorded without independent verification, and the changes stay uncommitted in the working tree. Retries are not implemented either: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
+- **Not yet:** retries are not implemented: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
+
+### Verification and commits
+
+The extension never trusts the session's word. Inside `chain_report`, for every item reported `done` or `built_awaiting_check`:
+
+1. It stages the item's changes (everything except the chain's own files, see below). With nothing to commit the attempt fails ("no changes to commit").
+2. It runs `testCommand` with `sh -c` and records the output under `.pi/chain/verification/`. If the tests fail, the attempt fails and the review is skipped.
+3. Unless the review is off, it starts a separate, read-only Pi process: `pi -p --no-session --tools read,grep,find,ls`, plus `--model` and `--thinking` from `review` when set. It receives only the item spec, the diff and the test output, never the session's conversation. The reviewer must end its answer with `VERDICT: approved` or `VERDICT: changes` and a `FINDINGS:` list; anything it cannot parse, a non-zero exit or a timeout counts as a rejection. The `pi` binary is the one on `PATH`.
+4. If tests and verdict pass, it commits the item as `<ID>: <first line of the summary>` and records the commit in `state.json`. Git hooks are not bypassed: a failing commit counts as a failed attempt.
+5. Otherwise the attempt is recorded as `failed` with the reason and the reviewer's findings, the uncommitted changes are saved on the branch `chain/failed/<ID>-<attempt>` (without moving `HEAD`) and the working tree is restored to the last commit. The agent is told to move on to the next item. The findings and the branch are attached to the kickoff of a later attempt of the item.
+
+The same save-and-restore runs for items reported `failed` or `blocked_decision` and for items closed without a report. If the changes cannot be saved, the tree is left untouched, the item stays `in_progress` and the chain stops.
+
+- **Review setting:** `review.enabled: false` is honored only with the `pi-subagents` executor. With `direct` (including `auto` falling back to it) the review stays on and a warning is shown.
+- **Git is required:** the project must be a git repository with at least one commit. Before each batch the working tree must have no uncommitted changes outside the chain's files; otherwise the chain stops and asks you to commit or stash them.
+- **Chain files:** `.pi/chain.json`, `.pi/chain/`, the `backlog`, `logsDir` and `analystStagingDir` paths are never committed, saved or deleted by the chain. Commit `.pi/chain.json` yourself. Ignored files are neither saved nor deleted.
+- **Timeouts:** tests and reviewer 30 minutes each (also the `git commit`, for hooks), other git commands 2 minutes.
+- **Limits:** files the tests create without ignoring them end up in the next item's diff, and an agent that commits by itself despite the instructions hides its commit from the diff.
 
 ### Item specs
 
@@ -156,7 +175,8 @@ The chain runs unattended. Before using it on a project, keep in mind:
 
 - Chain files are read only in projects that Pi trusts.
 - `testCommand` from `.pi/chain.json` is run as a shell command. Treat that file like any other script in the repository, and review it in projects you did not write.
-- The chain edits files and creates git commits in the working directory. Run it on a branch or in a dedicated worktree.
+- The chain edits files and creates git commits in the working directory. When an attempt fails it restores the working tree to the last commit (`git restore` and `git clean -fd`, after saving the changes on a `chain/failed/*` branch). Run it on a branch or in a dedicated worktree, and keep your own uncommitted work out of the tree: the chain refuses to start with changes outside its own files.
+- The final reviewer is a separate `pi` process with read-only tools, but it still reads the project, including its context files.
 - Use `maxHoursPerChain` and `maxCostPerChain` to limit how long and how much a chain can run.
 
 ## Development
