@@ -19,4 +19,4 @@ These are trivial changes: documentation, copy, configuration. For each item, in
 
 {{SPECS}}
 
-{{PREVIOUS_ATTEMPTS}}{{CLOSING_RULES}}
+{{PREVIOUS_ATTEMPTS}}{{NOTES}}{{CLOSING_RULES}}

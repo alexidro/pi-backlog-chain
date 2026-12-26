@@ -16,6 +16,8 @@ export interface KickoffInput {
   readonly template: string;
   /** State entries of the batch items before the batch started, by item id; used for the previous attempts. */
   readonly previous?: ReadonlyMap<string, ItemState>;
+  /** Text of each batch item's notes file (`/backlog-chain-note`), by item id; items without notes are absent. */
+  readonly notes?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -109,6 +111,27 @@ export function previousAttempts(input: KickoffInput): string {
   ].join("\n");
 }
 
+/**
+ * The notes the operator gave with `/backlog-chain-note` while earlier sessions worked on the batch items: they may
+ * change what is wanted, so later attempts get them. Empty when no item has notes.
+ */
+export function operatorNotes(input: KickoffInput): string {
+  const sections = input.batch.flatMap((item) => {
+    const text = input.notes?.get(item.id);
+    return text === undefined ? [] : [`<notes id="${item.id}">\n${text.trimEnd()}\n</notes>`];
+  });
+  if (sections.length === 0) return "";
+  return [
+    "## Operator notes",
+    "",
+    "The operator gave these notes while earlier sessions worked on these items. They refine the specs: follow them.",
+    "",
+    sections.join("\n\n"),
+    "",
+    "",
+  ].join("\n");
+}
+
 /** The rules every batch session follows to close its items, whatever the executor and mode. */
 export function closingRules(batch: readonly Item[]): string {
   const ids = batch.map((item) => item.id).join(", ");
@@ -158,6 +181,7 @@ export function kickoffValues(input: KickoffInput): Record<string, string> {
     ITEMS: itemTable(input.batch),
     SPECS: specSections(input),
     PREVIOUS_ATTEMPTS: previousAttempts(input),
+    NOTES: operatorNotes(input),
     TEST_COMMAND: input.testCommand,
     CLOSING_RULES: closingRules(input.batch),
     ANALYST_AGENT: input.agents.analyst,

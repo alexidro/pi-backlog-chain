@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FileSystem } from "../src/files.ts";
-import { acquireLock, releaseLock } from "../src/lock.ts";
+import { acquireLock, liveLockHolder, releaseLock } from "../src/lock.ts";
 import { memoryFs } from "./helpers.ts";
 
 const LOCK = "/project/.pi/chain/lock";
@@ -144,5 +144,20 @@ describe("releaseLock", () => {
     const { fs } = memoryFs();
 
     expect(await releaseLock(fs, LOCK, 10)).toBe(false);
+  });
+});
+
+describe("liveLockHolder", () => {
+  it("returns the live pid that holds the lock and leaves the lock untouched", async () => {
+    const { fs, files } = memoryFs({ [LOCK]: body(20) });
+
+    expect(await liveLockHolder(fs, LOCK, alive(20))).toBe(20);
+    expect(files.get(LOCK)).toBe(body(20));
+  });
+
+  it("returns undefined for a free, malformed or dead lock, which any process can take", async () => {
+    expect(await liveLockHolder(memoryFs().fs, LOCK, alive(20))).toBeUndefined();
+    expect(await liveLockHolder(memoryFs({ [LOCK]: "garbage" }).fs, LOCK, alive(20))).toBeUndefined();
+    expect(await liveLockHolder(memoryFs({ [LOCK]: body(20) }).fs, LOCK, alive())).toBeUndefined();
   });
 });

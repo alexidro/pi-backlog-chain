@@ -22,4 +22,4 @@ These are small or medium items with real code. Handle them one at a time, in or
 
 {{SPECS}}
 
-{{PREVIOUS_ATTEMPTS}}{{CLOSING_RULES}}
+{{PREVIOUS_ATTEMPTS}}{{NOTES}}{{CLOSING_RULES}}

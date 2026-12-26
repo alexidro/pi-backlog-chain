@@ -9,7 +9,7 @@ import {
   type Timers,
 } from "../src/listening.ts";
 
-const STATES: readonly ListeningState[] = ["listening", "selecting", "running", "closing", "paused"];
+const STATES: readonly ListeningState[] = ["listening", "selecting", "running", "closing", "paused", "frozen"];
 const EVENTS: readonly ListeningEvent[] = [
   { type: "select" },
   { type: "found" },
@@ -17,6 +17,9 @@ const EVENTS: readonly ListeningEvent[] = [
   { type: "run_started" },
   { type: "run_settled" },
   { type: "stop" },
+  { type: "freeze" },
+  { type: "thaw" },
+  { type: "freeze_removed" },
 ];
 
 /** Every (state, event) pair that changes the state; every other pair must leave it as it is. */
@@ -33,6 +36,10 @@ const CHANGES: ReadonlyArray<readonly [ListeningState, ListeningEvent["type"], L
   ["selecting", "stop", "paused"],
   ["running", "stop", "paused"],
   ["closing", "stop", "paused"],
+  ["running", "freeze", "frozen"],
+  ["paused", "freeze", "frozen"],
+  ["frozen", "thaw", "running"],
+  ["frozen", "freeze_removed", "paused"],
 ];
 
 describe("transition", () => {
@@ -62,6 +69,46 @@ describe("transition", () => {
     expect(run("found")).toBe("running");
   });
 
+  it("leaves frozen only by thaw or a removed freeze file: a stop, a selection or a run the operator starts keep it frozen", () => {
+    for (const type of ["stop", "select", "run_started", "run_settled", "found", "empty", "freeze"] as const) {
+      expect(transition("frozen", { type }), type).toBe("frozen");
+    }
+  });
+
+  it("freezes only a batch session that works or is paused, not one that selects, closes or listens", () => {
+    expect(transition("selecting", { type: "freeze" })).toBe("selecting");
+    expect(transition("closing", { type: "freeze" })).toBe("closing");
+    expect(transition("listening", { type: "freeze" })).toBe("listening");
+  });
+
+  it("follows a freeze and a thaw in the middle of a batch, then the normal cycle", () => {
+    let state: ListeningState = "running";
+    const run = (type: ListeningEvent["type"]) => (state = transition(state, { type } as ListeningEvent));
+
+    expect(run("freeze")).toBe("frozen");
+    expect(run("thaw")).toBe("running");
+    expect(run("run_settled")).toBe("closing");
+    expect(run("stop")).toBe("paused");
+    expect(run("select")).toBe("selecting");
+  });
+
+  it("recovers from a freeze given up by deleting the freeze file: the next step can select, listen and wake up", () => {
+    let state: ListeningState = "frozen";
+    const run = (type: ListeningEvent["type"]) => (state = transition(state, { type } as ListeningEvent));
+
+    expect(run("select")).toBe("frozen");
+    expect(run("freeze_removed")).toBe("paused");
+    expect(run("select")).toBe("selecting");
+    expect(run("empty")).toBe("listening");
+    expect(run("select")).toBe("selecting");
+  });
+
+  it("ignores a removed freeze file when the chain is not frozen", () => {
+    for (const state of STATES.filter((entry) => entry !== "frozen")) {
+      expect(transition(state, { type: "freeze_removed" }), state).toBe(state);
+    }
+  });
+
   it("ignores a result or a settled run that does not match the state", () => {
     expect(transition("listening", { type: "found" })).toBe("listening");
     expect(transition("running", { type: "empty" })).toBe("running");
@@ -79,6 +126,10 @@ describe("statusFor", () => {
 
   it("is grey when stopped", () => {
     expect(statusFor("paused")).toEqual({ text: "backlog chain paused", color: "dim" });
+  });
+
+  it("is grey and says frozen when frozen", () => {
+    expect(statusFor("frozen")).toEqual({ text: "backlog chain frozen", color: "dim" });
   });
 });
 

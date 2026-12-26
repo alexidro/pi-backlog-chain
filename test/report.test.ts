@@ -13,6 +13,7 @@ import {
   isLiveBatchSession,
   kickoffFailedReason,
   leftoverReason,
+  FROZEN_REPORT_ERROR,
   reportGate,
   reportResultText,
   revertBatch,
@@ -403,6 +404,13 @@ describe("reportGate", () => {
 
   it("accepts a report in a reopened (not live) session, as before", () => {
     expect(reportGate({ live: false, chainActive: false })).toEqual({ ok: true });
+  });
+
+  it("refuses every report while the chain is frozen, in any session, telling the agent to end its turn", () => {
+    expect(reportGate({ live: true, chainActive: false, frozen: true })).toEqual({ ok: false, error: FROZEN_REPORT_ERROR });
+    expect(reportGate({ live: false, chainActive: false, frozen: true }).ok).toBe(false);
+    expect(FROZEN_REPORT_ERROR).toContain("end your turn");
+    expect(FROZEN_REPORT_ERROR).toContain("/backlog-chain-thaw");
   });
 });
 

@@ -70,8 +70,26 @@ export const testsPassed = (test: TestRun): boolean => test.code === 0 && !test.
 export interface ReviewInput {
   readonly id: string;
   readonly spec: string;
+  /** The item's notes file (`/backlog-chain-note`), when the operator gave notes. */
+  readonly notes?: string;
   readonly diff: string;
   readonly test: TestRun;
+}
+
+/** The operator's notes for the reviewer: they may change what the spec asks, so the change is judged against both. */
+function reviewNotes(input: ReviewInput): string {
+  if (input.notes === undefined || input.notes.trim() === "") return "";
+  return [
+    "## Operator notes",
+    "",
+    "The operator gave these notes while the item was being implemented. They refine the spec: judge the change against the spec and these notes together.",
+    "",
+    `<notes id="${input.id}">`,
+    input.notes.trimEnd(),
+    "</notes>",
+    "",
+    "",
+  ].join("\n");
 }
 
 /** The reviewer prompt from `templates/review.md`; long diffs and test outputs are cut with a visible marker. */
@@ -79,6 +97,7 @@ export function reviewerPrompt(template: string, input: ReviewInput): string {
   return renderTemplate(template, {
     ITEM_ID: input.id,
     SPEC: input.spec.trimEnd(),
+    NOTES: reviewNotes(input),
     TEST_COMMAND: input.test.command,
     TEST_OUTPUT: truncateStart(input.test.output.trimEnd(), MAX_TEST_OUTPUT_CHARS),
     DIFF: truncateEnd(input.diff.trimEnd(), MAX_DIFF_CHARS),

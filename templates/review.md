@@ -13,7 +13,7 @@ You are the final reviewer of item {{ITEM_ID}}, implemented by an autonomous Pi 
 {{SPEC}}
 </spec>
 
-## Test output
+{{NOTES}}## Test output
 
 Command: `{{TEST_COMMAND}}`
 

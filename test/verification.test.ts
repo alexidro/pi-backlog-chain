@@ -95,6 +95,19 @@ describe("reviewerPrompt", () => {
     expect(prompt).toContain("VERDICT: <approved or changes>");
   });
 
+  it("leaves the operator notes out when there are none", () => {
+    expect(reviewerPrompt(reviewTemplate, input)).toContain("</spec>\n\n## Test output");
+    expect(reviewerPrompt(reviewTemplate, { ...input, notes: " \n" })).not.toContain("Operator notes");
+  });
+
+  it("gives the reviewer the operator notes between the spec and the test output", () => {
+    const prompt = reviewerPrompt(reviewTemplate, { ...input, notes: "## 2026-12-11T19:30:00.000Z\n\nkeep the old login\n" });
+
+    expect(prompt).toContain(
+      '</spec>\n\n## Operator notes\n\nThe operator gave these notes while the item was being implemented. They refine the spec: judge the change against the spec and these notes together.\n\n<notes id="AUTH-1">\n## 2026-12-11T19:30:00.000Z\n\nkeep the old login\n</notes>\n\n## Test output',
+    );
+  });
+
   it("truncates a huge diff with a marker", () => {
     const prompt = reviewerPrompt(reviewTemplate, { ...input, diff: "x".repeat(MAX_DIFF_CHARS + 10) });
 

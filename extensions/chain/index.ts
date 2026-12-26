@@ -35,6 +35,45 @@ import {
   type LockOwner,
 } from "../../src/analyst.ts";
 import { DEFAULT_CONFIG, type ChainConfig, type Executor } from "../../src/config.ts";
+import {
+  FREEZE_COMMAND,
+  NEXT_COMMAND,
+  NOTE_COMMAND,
+  START_COMMAND,
+  STOP_COMMAND,
+  THAW_COMMAND,
+  appendNote,
+  fileExists,
+  freezeFileName,
+  freezeRefusal,
+  freezeRecord,
+  invalidFreezeMessage,
+  isFrozenSession,
+  isThawOf,
+  noteDelivery,
+  noteMessage,
+  openItems,
+  readFreeze,
+  readNotes,
+  readStopFlag,
+  removeFreeze,
+  removeStopFlag,
+  settledRunGoesOn,
+  stepControl,
+  stopAction,
+  stopFileName,
+  thawResumeMessage,
+  withFreshItems,
+  withFrozenNote,
+  withThawRequest,
+  withoutThawRequest,
+  writeFreeze,
+  writeStopFlag,
+  type ChainView,
+  type ControlFile,
+  type FreezePhase,
+  type FreezeRecord,
+} from "../../src/control.ts";
 import { batchMode, resolveExecutor } from "../../src/executor.ts";
 import {
   NOT_INITIALIZED_MESSAGE,
@@ -78,7 +117,7 @@ import {
   type Timers,
   type WakeScheduler,
 } from "../../src/listening.ts";
-import { acquireLock, releaseLock } from "../../src/lock.ts";
+import { acquireLock, liveLockHolder, releaseLock } from "../../src/lock.ts";
 import {
   MARKER_TYPE,
   analysisMarker,
@@ -174,8 +213,6 @@ import {
 } from "../../src/verification.ts";
 
 const TEMPLATES_DIR = fileURLToPath(new URL("../../templates/", import.meta.url));
-const START_COMMAND = "/backlog-chain-start";
-const NEXT_COMMAND = "/backlog-chain-next";
 const SETUP_COMMAND = "/backlog-chain-setup";
 const CONFIG_COMMAND = "/backlog-chain-config";
 const ANALYSIS_COMMAND = "/backlog-chain-analysis";
@@ -183,7 +220,14 @@ const RUN_SETUP = "Run setup now";
 const CANCEL = "Cancel";
 const CHAIN_TITLE = "π Chain";
 const STATUS_KEY = "backlog-chain";
+/** `customType` of the message a `/backlog-chain-note` reaches the batch session with. */
+const NOTE_MESSAGE_TYPE = "backlog-chain-note";
 const NEEDS_OPERATOR = new Set(["built_awaiting_check", "blocked_decision", "failed", "invalid"]);
+
+/** The fresh context `withSession` receives after `ctx.switchSession` (Pi does not export its type by name). */
+type SwitchedContext = Parameters<
+  NonNullable<NonNullable<Parameters<ExtensionCommandContext["switchSession"]>[1]>["withSession"]>
+>[0];
 
 const files = nodeFileSystem(fsp);
 const now = () => new Date().toISOString();
@@ -336,8 +380,31 @@ async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[],
   }
 }
 
-/** At Pi's startup: warns about a chain interrupted by a previous Pi process and pre-fills the command. Never starts it. */
-function offerResume(ctx: ExtensionContext, state: ChainState) {
+/** Reads the freeze file; a file that cannot be read counts as invalid, with the reason. */
+async function readFreezeFile(paths: ChainPaths): Promise<ControlFile<FreezeRecord>> {
+  try {
+    return await readFreeze(files, paths);
+  } catch (error) {
+    return { kind: "invalid", errors: [errorText(error)] };
+  }
+}
+
+/**
+ * At Pi's startup: warns about a frozen chain, or one interrupted by a previous Pi process, and pre-fills the command
+ * that resumes it (`/backlog-chain-thaw` for a frozen one). Never starts it.
+ */
+function offerResume(ctx: ExtensionContext, state: ChainState, freeze: ControlFile<FreezeRecord>) {
+  if (freeze.kind === "invalid") {
+    ctx.ui.notify(`The backlog chain cannot resume: ${invalidFreezeMessage(chainPaths(ctx), freeze.errors)}.`, "error");
+    return;
+  }
+  if (freeze.kind === "present") {
+    const open = openItems(state, freeze.value.items.map((entry) => entry.id));
+    const items = open.length > 0 ? `${open.join(", ")} in progress` : "no item left open";
+    ctx.ui.notify(`The backlog chain is frozen (${items}). Press Enter to run ${THAW_COMMAND} and resume the frozen session.`, "warning");
+    ctx.ui.setEditorText(THAW_COMMAND);
+    return;
+  }
   const interrupted = currentBatch(state);
   if (interrupted.length === 0) return;
   ctx.ui.notify(
@@ -358,7 +425,37 @@ async function offerResumeInOrdinarySession(ctx: ExtensionContext) {
   } catch {
     return;
   }
-  offerResume(ctx, state);
+  offerResume(ctx, state, await readFreezeFile(chainPaths(ctx)));
+}
+
+/**
+ * After the switch of `/backlog-chain-thaw`, with the fresh `ctx` only: the reopened session has removed the freeze
+ * file when it took the chain back (see `session_start`), and then gets the resume message. When the file is still
+ * there the session refused the thaw: it said why and dropped the thaw request, unless its start stopped earlier (an
+ * untrusted project, chain files with problems). The request is dropped here then, so that reopening the session by
+ * hand later in this process is not taken for a thaw.
+ */
+async function resumeThawedSession(fresh: SwitchedContext, record: FreezeRecord) {
+  try {
+    const paths = chainPaths(fresh);
+    const freeze = await readFreeze(files, paths);
+    if (freeze.kind === "present" && freeze.value.thawRequestedBy === process.pid) {
+      await writeFreeze(files, paths, withoutThawRequest(freeze.value));
+      report(fresh, {
+        level: "warning",
+        message: `Chain not thawed: the reopened session could not take the chain back (see the messages above); the chain stays frozen. Fix the problem, then run ${THAW_COMMAND} again`,
+      });
+    }
+    if (freeze.kind !== "absent") return;
+    const chain = await loadOrThrow(paths);
+    const open = openItems(chain.state, record.items.map((entry) => entry.id));
+    await fresh.sendUserMessage(thawResumeMessage(record, open));
+  } catch (error) {
+    report(fresh, {
+      level: "error",
+      message: `Chain thawed, but the resume message could not be sent (${errorText(error)}): write to the agent to continue the batch`,
+    });
+  }
 }
 
 /** This process as the owner of the analyst lock. */
@@ -711,9 +808,32 @@ export default function (pi: ExtensionAPI) {
   let nextDispatched = false;
   /** Whether pi-subagents is there, found at `session_start` of a batch session; verification reads it. */
   let batchSubagents: SubagentsDetection | undefined;
+  /** The item a `chain_report` is verifying (tests, final review, commit); the freeze file records it as the phase. */
+  let verifyingItem: string | undefined;
+  /**
+   * True from the moment `/backlog-chain-thaw` asks to reopen the frozen session until the switch: the lock stays with
+   * this process across the switch, so the reopened session finds it free (see `session_shutdown`).
+   */
+  let thawing = false;
+  /**
+   * True while `/backlog-chain-freeze` writes the freeze file, after its checks passed and before the chain is frozen
+   * in memory: the chain counts as frozen already (see `ChainView.freezing`).
+   */
+  let freezing = false;
+  /** A batch run settled while `freezing`: if the freeze then fails, the batch is left paused, as after Escape. */
+  let settledDuringFreeze = false;
 
   /** True in a session the chain opened for itself (batch or listening); false in ordinary and analysis sessions. */
   const isChainSession = () => marker !== undefined && marker.kind !== "analysis";
+
+  /** What the control commands need to know about the chain in this instance. */
+  const chainView = (): ChainView => ({
+    marker: marker?.kind,
+    chainActive,
+    state: listeningState,
+    switching: cycleRunning || nextDispatched,
+    freezing,
+  });
 
   /** Moves the cycle; a stopped chain stops listening. */
   const applyEvent = (event: ListeningEvent) => {
@@ -773,26 +893,33 @@ export default function (pi: ExtensionAPI) {
     listener = started;
   };
 
-  /** Stops the chain on an error: the lock and the listener are given back, the reason is reported (`notice`). */
+  /**
+   * Stops the chain on an error: the lock and the listener are given back, the reason is reported (`notice`). A
+   * frozen chain keeps the lock until it is thawed or given up.
+   */
   const stopChain = (ctx: ExtensionContext, message: string, notice = `Chain stopped: ${message}`) => {
     chainActive = false;
     stopReason = message;
     applyEvent({ type: "stop" });
-    void releaseChainLock(chainPaths(ctx));
+    if (listeningState !== "frozen") void releaseChainLock(chainPaths(ctx));
     report(ctx, { level: "error", message: notice });
-    if (isChainSession()) showPaused(ctx);
+    // A frozen chain stays frozen (and grey) until it is thawed.
+    if (isChainSession()) showState(ctx, listeningState);
   };
 
   /** The chain finds `chain.json` gone on its own: it stops without a dialog, since nobody may be at the keyboard. */
   const stopNotInitialized = (ctx: ExtensionContext) =>
     stopChain(ctx, NO_LONGER_INITIALIZED_MESSAGE, NO_LONGER_INITIALIZED_MESSAGE);
 
-  /** The chain waits for the operator: the lock is given back and the status turns grey. Nothing is reported. */
+  /**
+   * The chain waits for the operator: the lock is given back (kept by a frozen chain) and the status turns grey.
+   * Nothing is reported.
+   */
   const pauseChain = (ctx: ExtensionContext) => {
     chainActive = false;
     applyEvent({ type: "stop" });
-    void releaseChainLock(chainPaths(ctx));
-    if (isChainSession()) showPaused(ctx);
+    if (listeningState !== "frozen") void releaseChainLock(chainPaths(ctx));
+    if (isChainSession()) showState(ctx, listeningState);
   };
 
   /**
@@ -858,6 +985,7 @@ export default function (pi: ExtensionAPI) {
     if (policy.warning) report(ctx, { level: "warning", message: policy.warning });
     const verificationFile = (name: string) => join(paths.root, verificationDir(paths), `${params.item}-${attempt}-${name}`);
     const spec = (await readSpecTexts(files, paths, config.specsDir, [params.item])).get(params.item);
+    const notes = (await readNotes(files, paths, [params.item])).get(params.item);
 
     const runTests = async (): Promise<TestRun> => {
       const { command, args } = testCommandArgs(config.testCommand);
@@ -875,7 +1003,7 @@ export default function (pi: ExtensionAPI) {
       review = async (diff, test) => {
         // pi.exec has no stdin and a single argument is limited in size: the prompt travels as an `@file` attachment.
         const promptFile = verificationFile("review.md");
-        const prompt = reviewerPrompt(template, { id: params.item, spec: spec ?? "(spec file not found)", diff, test });
+        const prompt = reviewerPrompt(template, { id: params.item, spec: spec ?? "(spec file not found)", notes, diff, test });
         await writeAtomic(files, promptFile, prompt);
         const run = await pi.exec("pi", reviewerArgs(config.review, promptFile), {
           cwd: ctx.cwd,
@@ -931,12 +1059,14 @@ export default function (pi: ExtensionAPI) {
       parameters: ChainReportParams,
       executionMode: "sequential",
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        // First, before any git or state work: after a stop nothing may be staged, verified, written or committed.
-        const gate = reportGate({ live: leftoverSessionMarker !== undefined, chainActive, stopReason });
+        // First, before any git or state work: after a stop, or while the chain is frozen, nothing may be staged,
+        // verified, written or committed.
+        const paths = chainPaths(ctx);
+        const frozen = (await readFreezeFile(paths)).kind !== "absent";
+        const gate = reportGate({ live: leftoverSessionMarker !== undefined, chainActive, stopReason, frozen });
         if (!gate.ok) throw new Error(gate.error);
         const member = validateBatchMember(batchItems, params.item);
         if (!member.ok) throw new Error(member.error);
-        const paths = chainPaths(ctx);
         const chain = await loadOrThrow(paths);
         const manualCheck = chain.items.find((item) => item.id === params.item)?.manualCheck ?? false;
         // Validates the report and numbers the attempt; nothing is written until verification ends, so the item
@@ -949,7 +1079,10 @@ export default function (pi: ExtensionAPI) {
         let saved: SaveResult = { kind: "clean" };
         try {
           if (VERIFIED_STATUSES.has(params.status)) {
-            const result = await verifyReport(ctx, paths, chain, params, attempt, signal);
+            verifyingItem = params.item;
+            const result = await verifyReport(ctx, paths, chain, params, attempt, signal).finally(() => {
+              verifyingItem = undefined;
+            });
             if (result.kind === "aborted") {
               throw new AbortedReport(
                 `verification of ${params.item} was aborted: nothing recorded, the working tree is left as it is`,
@@ -1243,6 +1376,7 @@ export default function (pi: ExtensionAPI) {
       agents: chain.config.agents,
       template,
       previous: new Map(ids.flatMap((id) => (chain.state.items[id] ? [[id, chain.state.items[id]] as const] : []))),
+      notes: await readNotes(files, paths, ids),
     });
 
     const previous = chain.state;
@@ -1346,6 +1480,50 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  /**
+   * The freeze file was found gone while this instance is frozen: the operator deleted it to give up the frozen
+   * session. The chain is paused and gives the lock back; the next `/backlog-chain-start` closes the items left open.
+   */
+  const freezeGivenUp = async (ctx: ExtensionContext, paths: ChainPaths) => {
+    if (listeningState !== "frozen") return;
+    applyEvent({ type: "freeze_removed" });
+    await releaseChainLock(paths);
+    if (isChainSession()) showState(ctx, listeningState);
+  };
+
+  /**
+   * The control files checked by every chain step, before the lock and the leftovers (see `stepControl`). A freeze
+   * file found gone while this instance is frozen means the operator gave up the frozen session: the chain is paused
+   * and the step goes on. Returns true when the step can run.
+   */
+  const controlAllowsStep = async (ctx: ExtensionCommandContext, command: string, dispatchedByChain: boolean) => {
+    const paths = chainPaths(ctx);
+    try {
+      const freeze = await readFreeze(files, paths);
+      const stop = await readStopFlag(files, paths);
+      if (freeze.kind === "absent") await freezeGivenUp(ctx, paths);
+      const control = stepControl({ command, dispatchedByChain, state: listeningState, freezing, freeze, stop }, paths);
+      switch (control.kind) {
+        case "stop_chain":
+          stopChain(ctx, control.message);
+          return false;
+        case "refuse":
+          if (control.pause) pauseChain(ctx);
+          report(ctx, { level: "warning", message: control.message });
+          return false;
+        case "run":
+          if (control.removeStopFlag) {
+            await removeStopFlag(files, paths);
+            report(ctx, { level: "info", message: `Stop flag removed (${stopFileName(paths)}): the chain starts again` });
+          }
+          return true;
+      }
+    } catch (error) {
+      stopChain(ctx, `the control files could not be read: ${errorText(error)}`);
+      return false;
+    }
+  };
+
   /** Handler of `/backlog-chain-start` and `/backlog-chain-next`: typed by hand, the two behave the same. */
   const chainCommand = (command: string) => async (_args: string, ctx: ExtensionCommandContext) => {
     // The command the chain dispatched has arrived, whether or not the guards below let it run: the next wake-up may
@@ -1375,9 +1553,11 @@ export default function (pi: ExtensionAPI) {
     }
     // A setup run from the dialog happens here, in this session: the command goes on with the same, still fresh, ctx.
     if (!(await requireInitialized(ctx, setupServices(ctx), dispatchedByChain, () => stopNotInitialized(ctx)))) return;
-    stopReason = undefined;
+    // Set before the control files are read: a freeze typed meanwhile is refused instead of racing with the step.
     cycleRunning = true;
     try {
+      if (!(await controlAllowsStep(ctx, command, dispatchedByChain))) return;
+      stopReason = undefined;
       await runChainStep(ctx);
     } finally {
       cycleRunning = false;
@@ -1392,6 +1572,284 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("backlog-chain-next", {
     description: `Internal: opens the next batch session, dispatched by the chain after each batch; typed by hand it works like ${START_COMMAND}`,
     handler: chainCommand(NEXT_COMMAND),
+  });
+
+  /** First check of the control commands: a trusted, initialized project. They act on a chain, so no setup is offered. */
+  const controlCommandReady = async (ctx: ExtensionCommandContext, command: string) => {
+    if (!ctx.isProjectTrusted()) {
+      report(ctx, { level: "warning", message: `${command} refused: the project is not trusted, chain files not read` });
+      return false;
+    }
+    try {
+      if (await isInitialized(files, chainPaths(ctx))) return true;
+      report(ctx, { level: "warning", message: NOT_INITIALIZED_MESSAGE });
+    } catch (error) {
+      report(ctx, { level: "error", message: `Cannot read ${configFileName(chainPaths(ctx))}: ${errorText(error)}` });
+    }
+    return false;
+  };
+
+  /**
+   * `/backlog-chain-freeze`: the freeze file is written first, then the work is aborted, then the file is written again
+   * from the state as the work left it (a commit that could not be interrupted may have closed an item). The working
+   * tree is left as it is and this process keeps the chain lock.
+   */
+  const freezeChain = async (ctx: ExtensionCommandContext) => {
+    const paths = chainPaths(ctx);
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    const refusal = freezeRefusal(chainView(), sessionFile);
+    if (refusal !== undefined || sessionFile === undefined || marker?.kind !== "batch") {
+      report(ctx, { level: "warning", message: `${FREEZE_COMMAND} refused: ${refusal ?? "no chain batch works in this session"}` });
+      return;
+    }
+    const batch = marker.items;
+    // Before the first await: from here a run that settles neither closes the batch nor dispatches the next step.
+    freezing = true;
+    settledDuringFreeze = false;
+    try {
+      const existing = await readFreeze(files, paths);
+      if (existing.kind === "invalid") throw new Error(invalidFreezeMessage(paths, existing.errors));
+      if (existing.kind === "present") throw new Error(`the chain is already frozen; run ${THAW_COMMAND} to resume it`);
+      const chain = await loadOrThrow(paths);
+      const phase: FreezePhase = verifyingItem !== undefined ? "verifying" : ctx.isIdle() ? "paused" : "working";
+      const input = { sessionId: ctx.sessionManager.getSessionId(), sessionFile, batch, phase, frozenAt: now(), pid: process.pid };
+      await writeFreeze(files, paths, freezeRecord(input, chain.state));
+    } catch (error) {
+      freezing = false;
+      if (!settledDuringFreeze) {
+        report(ctx, { level: "error", message: `Chain not frozen: ${errorText(error)}` });
+        return;
+      }
+      // The run ended meanwhile and left its batch alone: it waits for the operator, as after Escape.
+      settledDuringFreeze = false;
+      applyEvent({ type: "stop" });
+      showState(ctx, listeningState);
+      report(ctx, {
+        level: "error",
+        message: `Chain not frozen: ${errorText(error)}. The run ended meanwhile, so the batch is paused: write to the agent to continue it, or run ${START_COMMAND} to close it and move on.`,
+      });
+      return;
+    }
+    // Before the abort: the aborted run settles without closing the batch or dispatching the next one.
+    freezing = false;
+    settledDuringFreeze = false;
+    chainActive = false;
+    applyEvent({ type: "freeze" });
+    showState(ctx, listeningState);
+    ctx.abort();
+    await ctx.waitForIdle();
+    try {
+      const fresh = await loadOrThrow(paths);
+      const current = await readFreeze(files, paths);
+      if (current.kind === "present") await writeFreeze(files, paths, withFreshItems(current.value, fresh.state));
+      const open = openItems(fresh.state, batch);
+      const items = open.length > 0 ? `${open.join(", ")} still in progress` : "every item of the batch was recorded";
+      report(ctx, {
+        level: "warning",
+        message: `Chain frozen (${items}); the working tree is left as it is. Run ${THAW_COMMAND} to resume this session.`,
+      });
+    } catch (error) {
+      report(ctx, {
+        level: "warning",
+        message: `Chain frozen, but ${freezeFileName(paths)} could not be updated after the work stopped (${errorText(error)}). Run ${THAW_COMMAND} to resume this session.`,
+      });
+    }
+  };
+
+  /**
+   * `/backlog-chain-thaw`: reopens the frozen session with `ctx.switchSession`, also when it is the current one. The
+   * reopened session takes the chain back (see `session_start`) and `resumeThawedSession` restarts its work.
+   */
+  const thawChain = async (ctx: ExtensionCommandContext) => {
+    if (marker?.kind === "analysis") {
+      report(ctx, { level: "warning", message: `${THAW_COMMAND} refused: this is an analysis session. Run it in the terminal of the chain.` });
+      return;
+    }
+    if (cycleRunning || chainActive || listeningState === "listening") {
+      report(ctx, { level: "warning", message: `${THAW_COMMAND} refused: the chain runs in this session` });
+      return;
+    }
+    if (!ctx.isIdle()) {
+      report(ctx, { level: "warning", message: `${THAW_COMMAND} ignored: a run is still going in this session; run it again when the run is over` });
+      return;
+    }
+    const paths = chainPaths(ctx);
+    let record: FreezeRecord;
+    try {
+      const freeze = await readFreeze(files, paths);
+      if (freeze.kind === "absent") {
+        await freezeGivenUp(ctx, paths);
+        report(ctx, { level: "info", message: `Nothing to thaw: the chain is not frozen. ${START_COMMAND} starts it.` });
+        return;
+      }
+      if (freeze.kind === "invalid") throw new Error(invalidFreezeMessage(paths, freeze.errors));
+      // The lock first: the frozen session must not be opened in a second Pi process while another one holds it.
+      const holder = await liveLockHolder(files, lockPath(paths), isProcessAlive);
+      if (holder !== undefined && holder !== process.pid) {
+        throw new Error(`another chain process (PID ${holder}) holds the lock; quit that Pi, then run ${THAW_COMMAND} again`);
+      }
+      if (!(await fileExists(files, freeze.value.sessionFile))) {
+        throw new Error(
+          `the frozen session file ${freeze.value.sessionFile} is missing. Delete ${freezeFileName(paths)} by hand to give up the frozen session, then run ${START_COMMAND}: its items still in progress are closed as interrupted`,
+        );
+      }
+      record = withThawRequest(freeze.value, process.pid);
+      await writeFreeze(files, paths, record);
+    } catch (error) {
+      report(ctx, { level: "error", message: `Chain not thawed: ${errorText(error)}` });
+      return;
+    }
+    // Plain data only from here on: after the switch the old ctx and pi are stale.
+    thawing = true;
+    const restoreFreeze = async (message: string) => {
+      thawing = false;
+      // Only a freeze file still asking for this thaw: a reopened session that took the chain back has removed it.
+      try {
+        const current = await readFreeze(files, paths);
+        if (current.kind === "present" && current.value.thawRequestedBy === process.pid) {
+          await writeFreeze(files, paths, withoutThawRequest(current.value));
+        }
+      } catch {
+        // The thaw request left in the file only lets a later /resume in this process count as a thaw.
+      }
+      try {
+        report(ctx, { level: "warning", message });
+      } catch {
+        // A switch that failed after the old session was closed leaves this ctx stale.
+        console.error(`pi-backlog-chain: ${message}`);
+      }
+    };
+    let cancelled: boolean;
+    try {
+      ({ cancelled } = await ctx.switchSession(record.sessionFile, { withSession: (fresh) => resumeThawedSession(fresh, record) }));
+    } catch (error) {
+      await restoreFreeze(`Chain not thawed: the frozen session could not be reopened (${errorText(error)}); the chain stays frozen`);
+      return;
+    }
+    if (cancelled) await restoreFreeze("Chain not thawed: the switch to the frozen session was cancelled; the chain stays frozen");
+  };
+
+  /**
+   * `/backlog-chain-stop`: writes the stop flag when a chain runs in this process (or is frozen), then pauses a
+   * listening chain at once; a working batch session finishes first (see `agent_settled`).
+   */
+  const stopChainCommand = async (ctx: ExtensionCommandContext) => {
+    const paths = chainPaths(ctx);
+    try {
+      const freeze = await readFreeze(files, paths);
+      const action = stopAction(chainView(), freeze.kind !== "absent");
+      if (action === "not_running") {
+        report(ctx, { level: "info", message: `No chain is running in this Pi process: nothing to stop, nothing written` });
+        return;
+      }
+      if ((await readStopFlag(files, paths)).kind === "absent") {
+        await writeStopFlag(files, paths, { version: 1, requestedAt: now(), pid: process.pid });
+      }
+      switch (action) {
+        case "pause_now":
+          pauseChain(ctx);
+          report(ctx, { level: "info", message: `Chain stopped: it no longer listens. Run ${START_COMMAND} to start it again.` });
+          return;
+        case "after_session":
+          report(ctx, {
+            level: "info",
+            message: `The chain stops after this session: the current batch session finishes, then no new one is started. Run ${START_COMMAND} to start it again.`,
+          });
+          return;
+        case "after_thaw":
+          report(ctx, {
+            level: "info",
+            message: `The chain is frozen: after ${THAW_COMMAND} the thawed session finishes, then no new one is started. Run ${START_COMMAND} to start it again.`,
+          });
+          return;
+      }
+    } catch (error) {
+      report(ctx, { level: "error", message: `Stop not recorded: ${errorText(error)}` });
+    }
+  };
+
+  /**
+   * `/backlog-chain-note <text>`: saved first in the notes file of every open item of the running or frozen batch,
+   * then delivered (see `noteDelivery`): steered into the running agent, queued for the next run of a batch paused
+   * with Escape, or kept in the freeze file for the thaw resume message.
+   */
+  const noteCommand = async (args: string, ctx: ExtensionCommandContext) => {
+    const text = args.trim();
+    if (text === "") {
+      report(ctx, {
+        level: "warning",
+        message: `Usage: ${NOTE_COMMAND} <text>. The note reaches the running chain session and is saved with its items.`,
+      });
+      return;
+    }
+    if (!(await controlCommandReady(ctx, NOTE_COMMAND))) return;
+    const paths = chainPaths(ctx);
+    try {
+      const freeze = await readFreeze(files, paths);
+      if (freeze.kind === "invalid") throw new Error(invalidFreezeMessage(paths, freeze.errors));
+      const delivery = noteDelivery(chainView(), freeze.kind === "present", ctx.isIdle());
+      const batch = freeze.kind === "present" ? freeze.value.items.map((entry) => entry.id) : marker?.kind === "batch" ? marker.items : [];
+      if (delivery === undefined || batch.length === 0) {
+        throw new Error("no chain batch runs in this session and none is frozen. A note for a future item belongs in its spec.");
+      }
+      const open = openItems((await loadOrThrow(paths)).state, batch);
+      if (open.length === 0) throw new Error("every item of the batch is already reported");
+      const at = now();
+      for (const id of open) await appendNote(files, paths, id, at, text);
+      if (freeze.kind === "present") {
+        // Read again just before the write: a thaw in another Pi process may have removed the file meanwhile.
+        const current = await readFreeze(files, paths);
+        if (current.kind === "invalid") {
+          const message = `Note saved for ${open.join(", ")}, but not passed on: ${invalidFreezeMessage(paths, current.errors)}`;
+          report(ctx, { level: "warning", message });
+          return;
+        }
+        if (current.kind === "absent") {
+          report(ctx, {
+            level: "info",
+            message: `Note saved for ${open.join(", ")}, but the chain was thawed meanwhile and the note was not passed on: write it to the agent of the thawed session.`,
+          });
+          return;
+        }
+        await writeFreeze(files, paths, withFrozenNote(current.value, { at, text }));
+        report(ctx, { level: "info", message: `Note saved for ${open.join(", ")}: the chain is frozen, ${THAW_COMMAND} passes it on.` });
+        return;
+      }
+      pi.sendMessage(
+        { customType: NOTE_MESSAGE_TYPE, content: noteMessage(open, text), display: true },
+        { deliverAs: delivery === "steer" ? "steer" : "nextTurn" },
+      );
+      const when = delivery === "steer" ? "the agent reads it after its current step" : "the agent reads it when you write to it to continue the batch";
+      report(ctx, { level: "info", message: `Note saved for ${open.join(", ")} and sent: ${when}.` });
+    } catch (error) {
+      report(ctx, { level: "warning", message: `Note not saved: ${errorText(error)}` });
+    }
+  };
+
+  pi.registerCommand("backlog-chain-note", {
+    description: "Pass a note to the running chain session; it is also saved with the batch items",
+    handler: noteCommand,
+  });
+
+  pi.registerCommand("backlog-chain-freeze", {
+    description: `Interrupt the chain's work at once, leaving the working tree as it is; ${THAW_COMMAND} resumes it`,
+    handler: async (_args, ctx) => {
+      if (await controlCommandReady(ctx, FREEZE_COMMAND)) await freezeChain(ctx);
+    },
+  });
+
+  pi.registerCommand("backlog-chain-thaw", {
+    description: "Reopen the frozen chain session and resume its work",
+    handler: async (_args, ctx) => {
+      if (await controlCommandReady(ctx, THAW_COMMAND)) await thawChain(ctx);
+    },
+  });
+
+  pi.registerCommand("backlog-chain-stop", {
+    description: `Let the current chain session finish, then start no more; ${START_COMMAND} starts the chain again`,
+    handler: async (_args, ctx) => {
+      if (await controlCommandReady(ctx, STOP_COMMAND)) await stopChainCommand(ctx);
+    },
   });
 
   pi.registerCommand("backlog-chain-setup", {
@@ -1457,6 +1915,41 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  /**
+   * In the session `/backlog-chain-thaw` of this process reopened: takes the chain lock, removes the freeze file and
+   * makes the session live again. False, with the chain still frozen, when another chain process holds the lock or a
+   * file cannot be written.
+   */
+  const takeBackFrozenChain = async (ctx: ExtensionContext, record: FreezeRecord): Promise<boolean> => {
+    if (marker?.kind !== "batch") return false;
+    const paths = chainPaths(ctx);
+    const stayFrozen = async (message: string, level: "warning" | "error") => {
+      // Without the thaw request, reopening this session by hand later is not taken for a thaw.
+      await writeFreeze(files, paths, withoutThawRequest(record)).catch(() => {});
+      report(ctx, { level, message: `Chain not thawed: ${message}; the chain stays frozen` });
+      return false;
+    };
+    try {
+      const holder = await takeChainLock(ctx, paths);
+      if (holder) {
+        return stayFrozen(
+          `another chain process (PID ${holder.pid}) holds the lock. Quit that Pi, then run ${THAW_COMMAND} again`,
+          "warning",
+        );
+      }
+      await removeFreeze(files, paths);
+    } catch (error) {
+      return stayFrozen(errorText(error), "error");
+    }
+    leftoverSessionMarker = marker;
+    chainActive = true;
+    listeningState = "frozen";
+    applyEvent({ type: "thaw" });
+    showState(ctx, listeningState);
+    report(ctx, { level: "info", message: "Chain thawed: the frozen session goes on with its batch" });
+    return true;
+  };
+
   pi.on("session_start", async (event, ctx) => {
     marker = readMarker(ctx.sessionManager.getEntries());
     batchSubagents = undefined;
@@ -1481,6 +1974,7 @@ export default function (pi: ExtensionAPI) {
     const { chain, notices } = await prepareChain(files, chainPaths(ctx));
     for (const notice of notices) report(ctx, notice);
     if (!chain) return;
+    const freeze = await readFreezeFile(chainPaths(ctx));
     if (marker.kind === "listening") {
       // The chain has just opened this session (or the operator reloaded it): it waits for changes in the specs. One
       // reopened at startup, with /resume or with /fork stays paused until /backlog-chain-start.
@@ -1489,7 +1983,7 @@ export default function (pi: ExtensionAPI) {
         showListening(ctx);
         startListener(ctx, listenerConfig(chainPaths(ctx), chain.config));
       } else showPaused(ctx);
-      if (offersResume) offerResume(ctx, chain.state);
+      if (offersResume) offerResume(ctx, chain.state, freeze);
       return;
     }
     registerChainReport(marker.items);
@@ -1500,6 +1994,24 @@ export default function (pi: ExtensionAPI) {
       const executor = resolveExecutor(chain.config.executor, batchSubagents.detected);
       if (!executor.ok) report(ctx, { level: "error", message: executor.error });
     }
+    if (freeze.kind === "invalid") {
+      report(ctx, { level: "error", message: `Chain stopped: ${invalidFreezeMessage(chainPaths(ctx), freeze.errors)}` });
+      showPaused(ctx);
+      return;
+    }
+    // The frozen session stays frozen however it is reopened (`pi -c`, /resume, /reload), unless the thaw of this
+    // process reopened it and it can take the chain back.
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    if (freeze.kind === "present" && isFrozenSession(freeze.value, sessionFile)) {
+      const thawed = event.reason === "resume" && isThawOf(freeze.value, sessionFile, process.pid);
+      if (thawed && (await takeBackFrozenChain(ctx, freeze.value))) return;
+      // Not live: if the operator gives up the freeze (deletes the file), start closes its items as interrupted.
+      leftoverSessionMarker = undefined;
+      listeningState = "frozen";
+      showState(ctx, listeningState);
+      if (offersResume) offerResume(ctx, chain.state, freeze);
+      return;
+    }
     // A live batch session goes on with the chain; one reopened (`pi -c`, /resume, /fork) keeps its tool and grey
     // status but stays out of the chain until /backlog-chain-start.
     chainActive = live;
@@ -1509,26 +2021,33 @@ export default function (pi: ExtensionAPI) {
       listeningState = "running";
       showRunning(ctx);
     } else showPaused(ctx);
-    if (offersResume) offerResume(ctx, chain.state);
+    if (offersResume) offerResume(ctx, chain.state, freeze);
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
     stopListener();
     // A new session is the chain's own next batch (or the operator leaving): the lock stays with this process, which
-    // takes it again at the next step. Any other end of the session gives it back.
-    if (event.reason !== "new" && ctx.isProjectTrusted()) await releaseChainLock(chainPaths(ctx));
+    // takes it again at the next step. A frozen chain keeps it until Pi quits, also across the switch of its thaw.
+    // Any other end of the session gives it back.
+    const keepsLock = event.reason === "new" || (event.reason !== "quit" && (listeningState === "frozen" || thawing));
+    if (!keepsLock && ctx.isProjectTrusted()) await releaseChainLock(chainPaths(ctx));
   });
 
   pi.on("agent_start", async (_event, ctx) => {
     // In a live batch session the operator continues a paused batch by writing to the agent.
     if (marker && chainActive) {
       applyEvent({ type: "run_started" });
-      showRunning(ctx);
+      showState(ctx, listeningState);
     }
   });
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (marker?.kind !== "batch" || !chainActive) return;
+    if (marker?.kind !== "batch") return;
+    if (!settledRunGoesOn(chainView())) {
+      // A freeze being written: the batch is left as it is, for the thaw (or as after Escape, if the freeze fails).
+      if (freezing) settledDuringFreeze = true;
+      return;
+    }
     if (event.aborted) {
       // The chain stays active and keeps its lock: writing to the agent continues the batch (agent_start).
       applyEvent({ type: "stop" });
@@ -1540,6 +2059,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const ids = marker.items;
+    let stopRequested: boolean;
     try {
       const paths = chainPaths(ctx);
       const chain = await loadOrThrow(paths);
@@ -1558,12 +2078,27 @@ export default function (pi: ExtensionAPI) {
         pauseChain(ctx);
         return;
       }
+      stopRequested = (await readStopFlag(files, paths)).kind !== "absent";
     } catch (error) {
       if (error instanceof ProjectNotInitialized) stopNotInitialized(ctx);
       else stopChain(ctx, errorText(error));
       return;
     }
+    // Checked again after the writes: a freeze typed meanwhile keeps the chain from moving on.
+    if (!settledRunGoesOn(chainView())) {
+      if (freezing) settledDuringFreeze = true;
+      return;
+    }
     applyEvent({ type: "run_settled" });
+    // /backlog-chain-stop: this session was the last one.
+    if (stopRequested) {
+      pauseChain(ctx);
+      report(ctx, {
+        level: "info",
+        message: `Chain stopped with ${STOP_COMMAND}: this batch session is over and no new one is started. Run ${START_COMMAND} to start it again.`,
+      });
+      return;
+    }
     nextDispatched = true;
     pi.sendUserMessage(NEXT_COMMAND, { expandPromptTemplates: true });
   });

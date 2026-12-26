@@ -11,6 +11,7 @@ import {
   delegationRules,
   directExecutor,
   kickoffValues,
+  operatorNotes,
   piSubagentsExecutor,
   previousAttempts,
   renderTemplate,
@@ -164,6 +165,17 @@ describe("directExecutor", () => {
     expect(text).toContain(`</spec>\n\n${values.PREVIOUS_ATTEMPTS}## Closing rules`);
   });
 
+  it.each(MODES)("puts the operator notes of the shipped %s template after the previous attempts", (mode) => {
+    const previous = new Map([
+      ["DOC-1", { status: "failed" as const, attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z", findings: ["typo left"] }],
+    ]);
+    const notes = new Map([["DOC-2", "## 2026-12-11T19:30:00.000Z\n\nkeep the British spelling\n"]]);
+    const values = kickoffValues(input({ previous, notes }));
+    const text = directExecutor.kickoff(input({ template: SHIPPED_TEMPLATES[mode], previous, notes }));
+
+    expect(text).toContain(`</spec>\n\n${values.PREVIOUS_ATTEMPTS}${values.NOTES}## Closing rules`);
+  });
+
   it.each(MODES)("leaves no gap in the shipped %s template without previous attempts", (mode) => {
     const text = directExecutor.kickoff(input({ template: SHIPPED_TEMPLATES[mode] }));
 
@@ -213,6 +225,40 @@ describe("piSubagentsExecutor", () => {
     const text = piSubagentsExecutor.kickoff(input({ template: SUBAGENTS_TEMPLATES[mode], previous }));
 
     expect(text).toContain(`</spec>\n\n${values.PREVIOUS_ATTEMPTS}## Closing rules`);
+  });
+
+  it.each(MODES)("puts the operator notes of the shipped %s template before the rules", (mode) => {
+    const notes = new Map([["DOC-1", "## 2026-12-11T19:30:00.000Z\n\nuse the v2 API\n"]]);
+    const values = kickoffValues(input({ notes }));
+    const text = piSubagentsExecutor.kickoff(input({ template: SUBAGENTS_TEMPLATES[mode], notes }));
+
+    expect(text).toContain(`</spec>\n\n${values.NOTES}## Closing rules`);
+  });
+});
+
+describe("operatorNotes", () => {
+  it("is empty when no batch item has notes", () => {
+    expect(operatorNotes(input())).toBe("");
+    expect(operatorNotes(input({ notes: new Map([["OTHER-1", "x"]]) }))).toBe("");
+  });
+
+  it("lists the notes of each item in batch order, ending with a blank line before the rules", () => {
+    const notes = new Map([
+      ["DOC-2", "## t2\n\nsecond\n"],
+      ["DOC-1", "## t1\n\nfirst\n"],
+    ]);
+
+    expect(operatorNotes(input({ notes }))).toBe(
+      [
+        "## Operator notes",
+        "",
+        "The operator gave these notes while earlier sessions worked on these items. They refine the specs: follow them.",
+        "",
+        '<notes id="DOC-1">\n## t1\n\nfirst\n</notes>\n\n<notes id="DOC-2">\n## t2\n\nsecond\n</notes>',
+        "",
+        "",
+      ].join("\n"),
+    );
   });
 });
 

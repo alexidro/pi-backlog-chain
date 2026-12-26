@@ -250,6 +250,8 @@ export interface ReportGateInput {
   readonly chainActive: boolean;
   /** Why the chain stopped in this session; set only by an error stop, never by a pause (Escape). */
   readonly stopReason?: string;
+  /** A freeze file exists: the chain is frozen, in this session or another one. */
+  readonly frozen?: boolean;
 }
 
 /**
@@ -259,12 +261,17 @@ export interface ReportGateInput {
 export const STOPPED_REPORT_ERROR =
   "The chain has stopped in this session, so this report was not accepted and nothing was committed: end your turn now without further changes.";
 
+/** Tells the agent that the chain is frozen: nothing may be verified, committed or recorded until it is thawed. */
+export const FROZEN_REPORT_ERROR =
+  "The chain is frozen, so this report was not accepted and nothing was verified or recorded: end your turn now without further changes. The operator resumes the work with /backlog-chain-thaw.";
+
 /**
- * Decides whether a `chain_report` is accepted: refused only after an error stop, which `stopReason` records. A pause
- * (Escape) records no reason and writing to the agent continues the batch, so its reports are accepted; so are those of
- * a reopened (not live) session, which no stop in memory covers.
+ * Decides whether a `chain_report` is accepted: refused while the chain is frozen and after an error stop, which
+ * `stopReason` records. A pause (Escape) records no reason and writing to the agent continues the batch, so its
+ * reports are accepted; so are those of a reopened (not live) session, which no stop in memory covers.
  */
 export function reportGate(input: ReportGateInput): ReportCheck {
+  if (input.frozen === true) return { ok: false, error: FROZEN_REPORT_ERROR };
   if (input.stopReason === undefined) return { ok: true };
   return { ok: false, error: `${STOPPED_REPORT_ERROR} Reason: ${input.stopReason}` };
 }

@@ -31,7 +31,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | `pi-subagents` executor (detected over its event-bus RPC) | Done |
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Working (awaiting the operator's manual check) |
 | Listening mode and lock | Done |
-| Control commands (stop, freeze, thaw, note) | Planned |
+| Control commands (stop, freeze, thaw, note) | Working (awaiting the operator's manual check) |
 | Retries, quota handling, watchdog, tmux launcher | Planned |
 | JSONL logs, `/backlog-chain-log`, `/backlog-chain-digest` | Planned |
 
@@ -66,7 +66,11 @@ It can also be passed as Pi's initial message: `pi "/backlog-chain-start"`. The 
 | `/backlog-chain-setup` | Initializes the project: guided questions, then writes `.pi/chain.json`, the specs guide and template, and `backlog.md` |
 | `/backlog-chain-config` | Changes the settings of an initialized project, starting from the current values |
 | `/backlog-chain-start` | Starts the chain, or resumes it after a pause, a stop or a crash |
-| `/backlog-chain-next` | Internal: the chain dispatches it by itself after every batch. Typed by hand it works like `/backlog-chain-start` |
+| `/backlog-chain-next` | Internal: the chain dispatches it by itself after every batch. Typed by hand it works like `/backlog-chain-start`, except that it does not undo a stop |
+| `/backlog-chain-stop` | Lets the current session finish, then starts no more (see [Stop, freeze and notes](#stop-freeze-and-notes)) |
+| `/backlog-chain-freeze` | Interrupts work immediately and records the frozen session |
+| `/backlog-chain-thaw` | Reopens the frozen session and resumes its work |
+| `/backlog-chain-note <text>` | Passes details to the running session and saves them with its items |
 | `/backlog-chain-analysis` | Opens an analysis session that can read code and write specs only (see [Analysis sessions](#analysis-sessions)) |
 
 Each chain session is marked with a `backlog-chain` custom entry in its session file, which lists the items it owns. Only marked sessions get the chain's behavior: the terminal title "π Chain", the footer status, the `chain_report` tool and the `backlog.md` regeneration. An ordinary `pi` session in the same project is left alone.
@@ -112,12 +116,28 @@ The confirmation of the setup ("Write the setup") and of `/backlog-chain-config`
 
 With no ready item the chain does not stop: it goes to [listening mode](#listening-mode). Before selecting a batch, `/backlog-chain-start` closes the items still `in_progress` as failed attempts.
 
-- **Footer status:** chain sessions show `backlog chain running...` in green while the chain works and `backlog chain paused` in grey after an abort, a stop on error, or when a chain session is reopened; while it waits for new specs it shows `backlog chain listening...` in green.
+- **Footer status:** chain sessions show `backlog chain running...` in green while the chain works, `backlog chain paused` in grey after an abort, a stop, a stop on error, or when a chain session is reopened, and `backlog chain frozen` in grey after a freeze; while it waits for new specs it shows `backlog chain listening...` in green.
 - **Pausing:** pressing Escape aborts the run and pauses the chain without failing the items. To resume, either write to the agent in the same session, without leaving it (a `/reload` is fine; for example "continue"): when that run ends, the batch is closed as usual and the chain goes on. Or run `/backlog-chain-start`: the unreported items of the paused batch are closed as failed attempts ("batch closed by /backlog-chain-start before the item was reported") and the next batch starts. While a run is going, `/backlog-chain-start` and `/backlog-chain-next` are refused with a warning.
 - **After a crash:** if Pi stops while items are `in_progress`, the next time `pi` starts in the project it warns that the chain was interrupted and pre-fills the editor with `/backlog-chain-start`; press Enter to resume. The chain never restarts by itself. Those items are closed as failed attempts ("interrupted: the chain stopped before the item was reported").
 - **Reopened chain sessions:** a chain session reopened with `pi -c`, `/resume` or `/fork` keeps the title, the grey status and `chain_report`, but writing to the agent there does not continue the chain; run `/backlog-chain-start` to resume. Its leftover items are closed as interrupted.
 - **Executor:** `direct` makes the chain session implement the items itself. `pi-subagents` (optional, never bundled) makes it an orchestrator that runs an analyst, a worker and a reviewer as children, using the agents named in `agents`; for `direct` mode items only a worker runs. Before each batch the chain sends a `ping` over pi-subagents' event bus (`subagents:rpc:v1:request`, one-second timeout), with the registered tools as a fallback signal. `executor: "auto"` uses `pi-subagents` when detected and `direct` otherwise; a forced `"pi-subagents"` that is not detected stops the chain with an error. The kickoff tells the orchestrator to call `subagents_enable` first when `subagent` is not active, to run children in the foreground with a fresh context and to put the chain rules in each child's task text.
 - **Not yet:** retries are not implemented: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
+
+### Stop, freeze and notes
+
+These commands are typed in the Pi session that runs the chain. They work while the agent is working.
+
+**Stop** ends the chain cleanly. `/backlog-chain-stop` lets the current session finish (the footer stays green until then), then opens no new one and shows `backlog chain paused`. A listening chain pauses at once. The request is stored in `.pi/chain/stop`; only `/backlog-chain-start` removes it, then selects again right away. There is no separate resume command. With no chain in this Pi process and no frozen chain, nothing is written.
+
+**Freeze** stops everything immediately, for when you notice a problem. It works in the batch session the chain is running, also after Escape. `/backlog-chain-freeze` interrupts the agent and writes `.pi/chain/freeze.json` (session, items, phase and state). The working tree is left as it is, possibly with uncommitted or staged changes. A git commit that was already running cannot be interrupted, so its item may still be recorded.
+
+- While frozen, `/backlog-chain-start`, `/backlog-chain-next` and `chain_report` are refused, also in other Pi processes, and no item is closed. Writing to the agent does not restart the chain.
+- `/backlog-chain-thaw` reopens the frozen session and asks the agent to continue. It also works from another session or after restarting Pi, which pre-fills the command. Resuming the session by hand (`/resume`) is not a thaw.
+- While the Pi process that froze the chain is open, it keeps the lock: thaw there, or quit it first.
+- To give up a frozen batch, delete `.pi/chain/freeze.json` by hand, then run `/backlog-chain-start`: the open items are closed as failed attempts and their changes saved on a failed branch.
+- With pi-subagents, children running in the foreground are interrupted; children started in the background keep running.
+
+**Notes** add details while the agent works. `/backlog-chain-note <text>` appends the text to `.pi/chain/notes/<ID>.md` for every open item of the batch, then delivers it: during a run it reaches the agent before its next model call (steering); after Escape it goes with your next message, without restarting the work; while frozen it is sent on thaw. Saved notes are also added to the kickoff of a later attempt and given to the final reviewer. Subagents already running do not see them unless the orchestrator passes them on. Notes are local files and are never committed.
 
 ### Listening mode
 
@@ -145,7 +165,7 @@ The extension never trusts the session's word. Inside `chain_report`, for every 
 
 1. It stages the item's changes (everything except the chain's own files, see below). With nothing to commit the attempt fails ("no changes to commit").
 2. It runs `testCommand` with `sh -c` and records the output under `.pi/chain/verification/`. If the tests fail, the attempt fails and the review is skipped.
-3. Unless the review is off, it starts a separate, read-only Pi process: `pi -p --no-session --tools read,grep,find,ls`, plus `--model` and `--thinking` from `review` when set. It receives only the item spec, the diff and the test output, never the session's conversation. The reviewer must end its answer with `VERDICT: approved` or `VERDICT: changes` and a `FINDINGS:` list; anything it cannot parse, a non-zero exit or a timeout counts as a rejection. The `pi` binary is the one on `PATH`.
+3. Unless the review is off, it starts a separate, read-only Pi process: `pi -p --no-session --tools read,grep,find,ls`, plus `--model` and `--thinking` from `review` when set. It receives only the item spec, your notes on the item (`/backlog-chain-note`), the diff and the test output, never the session's conversation. The reviewer must end its answer with `VERDICT: approved` or `VERDICT: changes` and a `FINDINGS:` list; anything it cannot parse, a non-zero exit or a timeout counts as a rejection. The `pi` binary is the one on `PATH`.
 4. If tests and verdict pass, it commits the item as `<ID>: <first line of the summary>` and records the commit in `state.json`. Git hooks are not bypassed: a failing commit counts as a failed attempt.
 5. Otherwise the attempt is recorded as `failed` with the reason and the reviewer's findings, the uncommitted changes are saved on the branch `chain/failed/<ID>-<attempt>` (without moving `HEAD`) and the working tree is restored to the last commit. The agent is told to move on to the next item. The findings and the branch are attached to the kickoff of a later attempt of the item.
 

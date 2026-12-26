@@ -79,6 +79,20 @@ export async function acquireLock(
   throw new Error(`lock ${path} kept changing while being acquired`);
 }
 
+/**
+ * The PID of the live process that holds the lock at `path`, without touching it; undefined when the lock is free,
+ * malformed or held by a dead PID (any process can take it).
+ */
+export async function liveLockHolder(
+  fs: FileSystem,
+  path: string,
+  isAlive: (pid: number) => boolean,
+): Promise<number | undefined> {
+  const text = await fs.readText(path);
+  const holder = text === null ? null : parseLock(text);
+  return holder && isAlive(holder.pid) ? holder.pid : undefined;
+}
+
 /** Removes the lock only if `pid` holds it. A missing or malformed lock is left alone. Returns true when removed. */
 export async function releaseLock(fs: FileSystem, path: string, pid: number): Promise<boolean> {
   const text = await fs.readText(path);

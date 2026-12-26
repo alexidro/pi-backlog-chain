@@ -1,7 +1,7 @@
 import { isSpecFileName } from "./files.ts";
 
-/** State of the chain's cycle (listening mode). Frozen is added with the freeze and thaw commands. */
-export type ListeningState = "listening" | "selecting" | "running" | "closing" | "paused";
+/** State of the chain's cycle (listening mode). */
+export type ListeningState = "listening" | "selecting" | "running" | "closing" | "paused" | "frozen";
 
 export type ListeningEvent =
   /** A selection is asked for: `/backlog-chain-start`, a wake-up of the listener, or the next step after a batch. */
@@ -14,20 +14,34 @@ export type ListeningEvent =
   | { readonly type: "run_started" }
   /** The run of the batch session settled and its items are closed. */
   | { readonly type: "run_settled" }
-  /** The chain stops: an error, an aborted run, a cancelled switch. */
-  | { readonly type: "stop" };
+  /** The chain stops: an error, an aborted run, a cancelled switch, a stop requested with `/backlog-chain-stop`. */
+  | { readonly type: "stop" }
+  /** `/backlog-chain-freeze` interrupts the batch session's work, running or paused with Escape. */
+  | { readonly type: "freeze" }
+  /** `/backlog-chain-thaw` reopened the frozen session: its work goes on. */
+  | { readonly type: "thaw" }
+  /** The freeze file is gone without a thaw: the operator deleted it to give up the frozen session. */
+  | { readonly type: "freeze_removed" };
 
 /**
  * The next state of the cycle. An event that does not apply to the current state leaves it unchanged. `select` from
  * `running` is `/backlog-chain-start` typed in a batch session whose run is paused or over: it closes the batch and
  * moves on. A wake-up of the listener is not an event: it is dropped by the caller unless the state is `listening`.
+ * `frozen` is left only by `thaw`, or by `freeze_removed` when the freeze file is found gone (the chain is then
+ * paused): the freeze file on disk is the truth, so a stop or a run the operator starts by writing to the agent
+ * leaves it frozen.
  */
 export function transition(state: ListeningState, event: ListeningEvent): ListeningState {
+  if (state === "frozen") {
+    if (event.type === "thaw") return "running";
+    return event.type === "freeze_removed" ? "paused" : state;
+  }
   if (event.type === "stop") return "paused";
   switch (state) {
     case "paused":
       if (event.type === "select") return "selecting";
       if (event.type === "run_started") return "running";
+      if (event.type === "freeze") return "frozen";
       return state;
     case "listening":
       return event.type === "select" ? "selecting" : state;
@@ -37,6 +51,7 @@ export function transition(state: ListeningState, event: ListeningEvent): Listen
       return state;
     case "running":
       if (event.type === "run_settled") return "closing";
+      if (event.type === "freeze") return "frozen";
       return event.type === "select" ? "selecting" : state;
     case "closing":
       return event.type === "select" ? "selecting" : state;
@@ -49,7 +64,7 @@ export interface StatusLine {
   readonly color: "success" | "dim";
 }
 
-/** The footer status of a state: green while the chain listens or works, grey when it is stopped. */
+/** The footer status of a state: green while the chain listens or works, grey when it is stopped or frozen. */
 export function statusFor(state: ListeningState): StatusLine {
   switch (state) {
     case "listening":
@@ -60,6 +75,8 @@ export function statusFor(state: ListeningState): StatusLine {
       return { text: "backlog chain running...", color: "success" };
     case "paused":
       return { text: "backlog chain paused", color: "dim" };
+    case "frozen":
+      return { text: "backlog chain frozen", color: "dim" };
   }
 }
 
