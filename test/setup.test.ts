@@ -18,6 +18,8 @@ import {
   SPEC_TEMPLATE,
   answerQuestion,
   applySetup,
+  loadSetupState,
+  setupStoppedMessage,
   configDraft,
   configFromDraft,
   configSummary,
@@ -743,6 +745,45 @@ describe("notInitializedAction", () => {
   it("offers the setup for a command typed by hand, or only reports it without a UI", () => {
     expect(notInitializedAction(false, true)).toBe("offer_setup");
     expect(notInitializedAction(false, false)).toBe("report");
+  });
+});
+
+describe("loadSetupState", () => {
+  it("returns the empty state when state.json is missing", async () => {
+    const { fs, ops } = memoryFs();
+
+    expect(await loadSetupState(fs, paths)).toEqual({ ok: true, state: EMPTY_STATE });
+    expect(ops).toEqual([]);
+  });
+
+  it("returns the stored state", async () => {
+    const state = stateWith({ A: "done" });
+    const { fs } = memoryFs({ [STATE]: serializeState(state) });
+
+    expect(await loadSetupState(fs, paths)).toEqual({ ok: true, state });
+  });
+
+  it.each([
+    ["malformed JSON", "{"],
+    ["a schema violation", JSON.stringify({ version: 1, items: { A: { status: "bogus" } } })],
+  ])("stops on %s with the file named, writing nothing", async (_name, text) => {
+    const { fs, files, ops } = memoryFs({ [STATE]: text });
+
+    const result = await loadSetupState(fs, paths);
+
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.errors.length).toBeGreaterThan(0);
+    expect(!result.ok && result.errors.every((error) => error.startsWith("invalid .pi/chain/state.json: "))).toBe(true);
+    expect(ops).toEqual([]);
+    expect(files.get(STATE)).toBe(text);
+  });
+});
+
+describe("setupStoppedMessage", () => {
+  it("says nothing was written and lists the errors", () => {
+    expect(setupStoppedMessage(["invalid .pi/chain/state.json: a", "b"])).toBe(
+      "Setup stopped, nothing written: invalid .pi/chain/state.json: a; b",
+    );
   });
 });
 

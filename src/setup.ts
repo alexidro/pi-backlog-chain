@@ -17,7 +17,7 @@ import {
   type FileSystem,
 } from "./files.ts";
 import { isValidId, parseItem, splitFrontmatter } from "./item.ts";
-import { setItemState, type ChainState } from "./state.ts";
+import { setItemState, type ChainState, type StateResult } from "./state.ts";
 
 /** A settings file being edited: plain JSON, as it will be written. */
 export type Draft = Readonly<Record<string, unknown>>;
@@ -685,10 +685,26 @@ export function setupSummary(plan: SetupPlan, paths: ChainPaths, context: Questi
 
 export type SetupResult = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] };
 
+/** The state the setup starts from: `state.json` as it is, or the errors that stop the setup (an unreadable file). */
+export type SetupStateResult = StateResult;
+
+/**
+ * Loads `state.json` for the setup. The setup runs this before its first question, so an unreadable file stops it
+ * before the operator answers anything, and again in `applySetup`. A missing file is the empty state.
+ */
+export async function loadSetupState(fs: FileSystem, paths: ChainPaths): Promise<SetupStateResult> {
+  const loaded = await loadState(fs, paths);
+  if (loaded.ok) return loaded;
+  return { ok: false, errors: loaded.errors.map((error) => `invalid ${stateFileName(paths)}: ${error}`) };
+}
+
+/** The error shown when the setup stops without writing anything. */
+export const setupStoppedMessage = (errors: readonly string[]): string => `Setup stopped, nothing written: ${errors.join("; ")}`;
+
 /**
  * Writes the setup. `.pi/chain.json` is written last, so a crash before it leaves the project not initialized.
- * A `state.json` that cannot be read, or a backlog path holding a file the chain did not generate, stops the setup
- * before anything is written. The guide and the template never overwrite existing files; `.gitignore` only gets the chain line appended. `globalFile` is the global settings path.
+ * A `state.json` that cannot be read (also checked at the start of the setup, by `loadSetupState`), or a backlog path
+ * holding a file the chain did not generate, stops the setup before anything is written. The guide and the template never overwrite existing files; `.gitignore` only gets the chain line appended. `globalFile` is the global settings path.
  */
 export async function applySetup(
   fs: FileSystem,
@@ -697,8 +713,8 @@ export async function applySetup(
   globalFile: string,
   now: string,
 ): Promise<SetupResult> {
-  const state = await loadState(fs, paths);
-  if (!state.ok) return { ok: false, errors: state.errors.map((error) => `invalid ${stateFileName(paths)}: ${error}`) };
+  const state = await loadSetupState(fs, paths);
+  if (!state.ok) return state;
   if (isForeignBacklog(await fs.readText(join(paths.root, plan.config.backlog)))) {
     return { ok: false, errors: [foreignBacklogMessage(plan.config.backlog)] };
   }

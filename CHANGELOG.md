@@ -27,4 +27,5 @@ All notable changes to this package are documented here. Pi shows the entries ne
 
 ### Changed
 
+- Setup checks `.pi/chain/state.json` before its first question: an unreadable or invalid file stops `/backlog-chain-setup` with the error and writes nothing, instead of failing after the confirmation. The same check still runs before writing.
 - A project without `.pi/chain.json` is no longer read as "defaults": every command except `/backlog-chain-setup` requires the setup first.

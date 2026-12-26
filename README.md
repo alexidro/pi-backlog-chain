@@ -85,7 +85,7 @@ A project without `.pi/chain.json` is not initialized, and every command except 
 
 `/backlog-chain-setup` needs the interactive TUI (without it, nothing is written). In order:
 
-1. A project that already has `.pi/chain.json` is pointed to `/backlog-chain-config`.
+1. A project that already has `.pi/chain.json` is pointed to `/backlog-chain-config`. An unreadable or invalid `.pi/chain/state.json` stops the setup here, with the error, before any question; nothing is written, and the file is never overwritten (fix or remove it by hand).
 2. "Use defaults", "Configure step by step" or "Cancel". Step by step asks one question per option, grouped by topic, with the default shown; an empty answer keeps it and an invalid answer repeats the question with the error. `review.model` offers the models available in Pi plus "same as the session"; `agents` lists the agents found (pi-subagents builtins and user or project agents) and accepts any other name; `agents` and `review.enabled` are skipped with the `direct` executor.
 3. If `~/.pi/agent/chain.json` is missing, the weekly quota reset is asked once (it can be skipped).
 4. If `specsDir` already holds spec files, a summary shows how many have backlog-chain metadata, how many have none (they would all be treated as ready work, even if already done) and how many are invalid. Choices: use another folder, use this folder and mark the existing files as done (recorded in `.pi/chain/state.json` as "existing at setup"; invalid files, and files whose name is not a valid id, are not recorded: they stay invalid until fixed and the summary says how many), use it as is, or cancel. Your files are never modified. Specs kept in other folders are neither used nor converted.

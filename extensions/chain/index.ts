@@ -131,11 +131,13 @@ import {
   globalDraft,
   hasGitignoreEntry,
   isForeignBacklog,
+  loadSetupState,
   notInitializedAction,
   promptFor,
   readSpecsFolder,
   serializeConfig,
   setupDoneReport,
+  setupStoppedMessage,
   setupSummary,
   specCount,
   specFilesWithInvalidName,
@@ -476,6 +478,12 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
       report(ctx, { level: "info", message: `This project is already initialized: run ${CONFIG_COMMAND} to change its settings` });
       return "initialized";
     }
+    // Before any question: an unreadable state file would otherwise stop the setup only after the confirmation.
+    const loadedState = await loadSetupState(files, paths);
+    if (!loadedState.ok) {
+      report(ctx, { level: "error", message: setupStoppedMessage(loadedState.errors) });
+      return "not_initialized";
+    }
     const useDefaults = "Use defaults";
     const stepByStep = "Configure step by step";
     const shortcut = await ctx.ui.select("Set up backlog-chain in this project", [useDefaults, stepByStep, CANCEL]);
@@ -558,7 +566,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
     if (!result.ok) {
       report(ctx, {
         level: "error",
-        message: `Setup stopped, nothing written: ${result.errors.join("; ")}`,
+        message: setupStoppedMessage(result.errors),
       });
       return "not_initialized";
     }
