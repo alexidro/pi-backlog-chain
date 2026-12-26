@@ -438,12 +438,12 @@ describe("summarizeSpecsFolder", () => {
     expect(specCount(summary)).toBe(5);
   });
 
-  it("marks as done only the files whose name is a valid id", () => {
-    expect(existingSpecIds({ withMetadata: ["B"], withoutMetadata: ["A"], invalid: ["C", "bad name"] })).toEqual(["A", "B", "C"]);
+  it("marks as done only the valid specs, never the invalid ones", () => {
+    expect(existingSpecIds({ withMetadata: ["B"], withoutMetadata: ["A"], invalid: ["C", "bad name"] })).toEqual(["A", "B"]);
   });
 
-  it("counts the files that cannot be marked as done because their name is not a valid id", () => {
-    expect(specFilesWithInvalidName({ withMetadata: ["B"], withoutMetadata: ["A"], invalid: ["C", "bad name"] })).toBe(1);
+  it("counts the invalid files that are not marked as done", () => {
+    expect(specFilesWithInvalidName({ withMetadata: ["B"], withoutMetadata: ["A"], invalid: ["C", "bad name"] })).toBe(2);
     expect(specFilesWithInvalidName({ withMetadata: ["B"], withoutMetadata: [], invalid: [] })).toBe(0);
   });
 });
@@ -616,7 +616,7 @@ describe("setupSummary", () => {
     const lines = setupSummary({ ...plan, markDone: ["A"], markDoneSkipped: 1 }, paths, context, GLOBAL);
 
     expect(lines).toContain(
-      "Existing specs recorded as done in .pi/chain/state.json: 1 of 2 files; 1 file has a name that is not a valid id and stays invalid",
+      "Existing specs recorded as done in .pi/chain/state.json: 1 of 2 files; 1 invalid file is not recorded and stays invalid until fixed",
     );
   });
 
@@ -640,10 +640,10 @@ describe("markDoneSummary", () => {
 
   it("names how many files stay invalid, singular and plural", () => {
     expect(markDoneSummary(9, 1, STATE_FILE)).toBe(
-      "Existing specs recorded as done in .pi/chain/state.json: 9 of 10 files; 1 file has a name that is not a valid id and stays invalid",
+      "Existing specs recorded as done in .pi/chain/state.json: 9 of 10 files; 1 invalid file is not recorded and stays invalid until fixed",
     );
     expect(markDoneSummary(0, 2, STATE_FILE)).toBe(
-      "Existing specs recorded as done in .pi/chain/state.json: 0 of 2 files; 2 files have a name that is not a valid id and stay invalid",
+      "Existing specs recorded as done in .pi/chain/state.json: 0 of 2 files; 2 invalid files are not recorded and stay invalid until fixed",
     );
   });
 });

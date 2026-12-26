@@ -479,11 +479,14 @@ export function specsFolderTitle(specsDir: string, summary: SpecsFolderSummary):
 export const specsElsewhereNotice = (specsDir: string): string =>
   `Only the files in ${specsDir} are read as work items. Existing specs elsewhere in the project are neither used nor converted.`;
 
-/** The ids recorded as done by "mark the existing files as done": every spec file whose name is a valid id. */
+/**
+ * The ids recorded as done by "mark the existing files as done": the valid specs whose name is a valid id. Invalid
+ * specs are left out, so they stay invalid until fixed and are then worked on.
+ */
 export const existingSpecIds = (summary: SpecsFolderSummary): string[] =>
-  [...summary.withMetadata, ...summary.withoutMetadata, ...summary.invalid].filter(isValidId).sort();
+  [...summary.withMetadata, ...summary.withoutMetadata].filter(isValidId).sort();
 
-/** Spec files that "mark the existing files as done" cannot record: their name is not a valid id, so they stay invalid. */
+/** Spec files that "mark the existing files as done" does not record: invalid ones, or with a name that is not a valid id. */
 export const specFilesWithInvalidName = (summary: SpecsFolderSummary): number =>
   specCount(summary) - existingSpecIds(summary).length;
 
@@ -631,7 +634,7 @@ export interface SetupPlan {
   readonly config: ChainConfig;
   /** Spec ids recorded as done with the reason "existing at setup". */
   readonly markDone: readonly string[];
-  /** Spec files left out of `markDone` because their name is not a valid id: they stay invalid. */
+  /** Spec files left out of `markDone` because they are invalid or their name is not a valid id: they stay invalid. */
   readonly markDoneSkipped: number;
   /** Written to the global file when set (it was missing). */
   readonly globalConfig?: GlobalConfig;
@@ -645,7 +648,7 @@ export function markDoneSummary(recorded: number, skipped: number, stateFile: st
   const one = skipped === 1;
   return [
     `Existing specs recorded as done in ${stateFile}: ${recorded} of ${recorded + skipped} files;`,
-    `${skipped} ${one ? "file has" : "files have"} a name that is not a valid id and ${one ? "stays" : "stay"} invalid`,
+    `${skipped} invalid ${one ? "file is" : "files are"} not recorded and ${one ? "stays" : "stay"} invalid until fixed`,
   ].join(" ");
 }
 
