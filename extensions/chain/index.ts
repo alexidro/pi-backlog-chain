@@ -123,7 +123,7 @@ import {
   applySetup,
   configDraft,
   configFromDraft,
-  configSummary,
+  configConfirmation,
   existingSpecIds,
   foreignBacklogMessage,
   gitignoreQuestion,
@@ -138,12 +138,13 @@ import {
   serializeConfig,
   setupDoneReport,
   setupStoppedMessage,
-  setupSummary,
+  setupConfirmation,
   specCount,
   specFilesWithInvalidName,
   specsElsewhereNotice,
   specsFolderTitle,
   startQuestionnaire,
+  type Confirmation,
   type Draft,
   type GitignoreChoice,
   type QuestionContext,
@@ -461,6 +462,19 @@ async function askQuestions(
   return state.draft;
 }
 
+/**
+ * Asks a confirmation as a short select (see `Confirmation`). "Show the full settings" opens the complete list, then
+ * asks again. True only for the confirming choice; Escape cancels.
+ */
+async function confirmSummary(ctx: ExtensionCommandContext, confirmation: Confirmation): Promise<boolean> {
+  for (;;) {
+    const label = await ctx.ui.select(confirmation.title, confirmation.choices.map((entry) => entry.label));
+    const choice = confirmation.choices.find((entry) => entry.label === label)?.choice ?? "cancel";
+    if (choice !== "show_full") return choice === "confirm";
+    await ctx.ui.select(confirmation.full.title, [...confirmation.full.options]);
+  }
+}
+
 const setupCancelled = (ctx: ExtensionContext): SetupOutcome => {
   report(ctx, { level: "info", message: "Setup cancelled: nothing written, the project is not initialized" });
   return "not_initialized";
@@ -559,8 +573,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
     }
 
     const plan: SetupPlan = { config, markDone, markDoneSkipped, gitignore, ...(globalConfig ? { globalConfig } : {}) };
-    const summary = setupSummary(plan, paths, context, globalFile).join("\n");
-    if (!(await ctx.ui.confirm("Write the backlog-chain setup?", summary))) return setupCancelled(ctx);
+    if (!(await confirmSummary(ctx, setupConfirmation(plan, paths, context, globalFile)))) return setupCancelled(ctx);
 
     const result = await applySetup(files, paths, plan, globalFile, now());
     if (!result.ok) {
@@ -647,8 +660,7 @@ async function runConfig(ctx: ExtensionCommandContext, services: SetupServices):
     const draft = await askQuestions(ctx, CONFIG_QUESTIONNAIRE, configDraft(loaded.config), context);
     if (!draft) return unchanged();
     const config = configFromDraft(draft, CONFIG_DIR_NAME);
-    const summary = configSummary(config, context).join("\n");
-    if (!(await ctx.ui.confirm(`Save these settings to ${configFileName(paths)}?`, summary))) return unchanged();
+    if (!(await confirmSummary(ctx, configConfirmation(config, context, configFileName(paths))))) return unchanged();
     await writeAtomic(files, configPath(paths), serializeConfig(config));
     report(ctx, { level: "info", message: `Settings saved to ${configFileName(paths)}` });
   } catch (error) {

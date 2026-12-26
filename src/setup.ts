@@ -1,7 +1,7 @@
 import { join, posix } from "node:path";
 import { GENERATED_HEADER } from "./backlog.ts";
 import { GITIGNORE_COMMIT_MESSAGE, type GitignoreCommitResult, type GitignoreGitState } from "./git.ts";
-import { EXECUTORS, THINKING_LEVELS, isRecord, type ChainConfig } from "./config.ts";
+import { DEFAULT_CONFIG, EXECUTORS, THINKING_LEVELS, isRecord, type ChainConfig } from "./config.ts";
 import { WEEKDAYS, resolveGlobalConfig, serializeGlobalConfig, type GlobalConfig } from "./global-config.ts";
 import {
   checkConfig,
@@ -413,6 +413,71 @@ export function configSummary(config: ChainConfig, context: QuestionContext): st
   return CONFIG_QUESTIONS.map((question) => `${question.key}: ${formatValue(question, getAt(draft, question.key), context)}`);
 }
 
+/** The settings whose value differs from the defaults, one `key: value` line each, in the order of the questions. */
+export function settingsDifferingFromDefaults(config: ChainConfig, context: QuestionContext): string[] {
+  const draft = configDraft(config);
+  const defaults = configDraft(DEFAULT_CONFIG);
+  return CONFIG_QUESTIONS.flatMap((question) => {
+    const shown = formatValue(question, getAt(draft, question.key), context);
+    return shown === formatValue(question, getAt(defaults, question.key), context) ? [] : [`${question.key}: ${shown}`];
+  });
+}
+
+/** Settings listed one by one in the title of a confirmation; the rest is counted and left to the full settings. */
+export const MAX_COMPACT_SETTINGS = 4;
+
+/** The compact part of a confirmation title about the settings: only the values that differ from the defaults. */
+export function compactSettingsLines(config: ChainConfig, context: QuestionContext): string[] {
+  const changed = settingsDifferingFromDefaults(config, context);
+  if (changed.length === 0) return ["Settings: all at their defaults"];
+  const shown = changed.slice(0, MAX_COMPACT_SETTINGS).map((line) => `  ${line}`);
+  const more = changed.length - shown.length;
+  return [
+    "Settings that differ from the defaults:",
+    ...shown,
+    ...(more > 0 ? [`  ...and ${more} more (see the full settings)`] : []),
+  ];
+}
+
+export type ConfirmationChoice = "confirm" | "show_full" | "cancel";
+
+/**
+ * A confirmation that fits a terminal of 24 rows: a short `select` whose title holds a compact summary, so the choices
+ * stay on screen. `full` is a second `select` with the complete list of what will be written, read-only: any choice in
+ * it goes back to the confirmation.
+ */
+export interface Confirmation {
+  readonly title: string;
+  readonly choices: readonly { readonly choice: ConfirmationChoice; readonly label: string }[];
+  readonly full: { readonly title: string; readonly options: readonly string[] };
+}
+
+export const SHOW_FULL_SETTINGS = "Show the full settings";
+export const BACK_TO_CONFIRMATION = "Back to the choice";
+const CANCEL_LABEL = "Cancel";
+
+function confirmation(question: string, confirmLabel: string, compact: readonly string[], fullLines: readonly string[]): Confirmation {
+  return {
+    title: [question, ...compact].join("\n"),
+    choices: [
+      { choice: "confirm", label: confirmLabel },
+      { choice: "show_full", label: SHOW_FULL_SETTINGS },
+      { choice: "cancel", label: CANCEL_LABEL },
+    ],
+    full: { title: `${question}\nFull settings (nothing is written yet)`, options: [BACK_TO_CONFIRMATION, ...fullLines] },
+  };
+}
+
+/** The `/backlog-chain-config` confirmation: the settings that differ from the defaults, and the full list on demand. */
+export function configConfirmation(config: ChainConfig, context: QuestionContext, configFile: string): Confirmation {
+  return confirmation(
+    `Save these settings to ${configFile}?`,
+    "Save the settings",
+    compactSettingsLines(config, context),
+    configSummary(config, context),
+  );
+}
+
 /** What the existing spec files of `specsDir` contain, by id (the file name without `.md`); ignored files excluded. */
 export interface SpecsFolderSummary {
   /** Valid specs with a backlog-chain frontmatter. */
@@ -681,6 +746,41 @@ export function setupSummary(plan: SetupPlan, paths: ChainPaths, context: Questi
       ? [`${globalFile}: weekly quota reset ${reset ? `${reset.day} ${reset.time} ${reset.timezone}` : "none"}`]
       : []),
   ];
+}
+
+const compactMarkDone = (recorded: number, skipped: number): string | undefined =>
+  recorded === 0 && skipped === 0
+    ? undefined
+    : `${recorded} existing spec(s) recorded as done${skipped > 0 ? `; ${skipped} invalid not recorded` : ""}`;
+
+const compactGitignore = (choice: GitignoreChoice, configDir: string): string | undefined => {
+  const add = `.gitignore: add ${gitignoreEntry(configDir)}`;
+  if (choice === "leave") return undefined;
+  return choice === "add" ? `${add}, not committed` : `${add} and commit it alone`;
+};
+
+/**
+ * The setup confirmation: a compact summary (settings that differ from the defaults, the files written, the extras)
+ * and the complete `setupSummary` on demand.
+ */
+export function setupConfirmation(plan: SetupPlan, paths: ChainPaths, context: QuestionContext, globalFile: string): Confirmation {
+  const { config } = plan;
+  const reset = plan.globalConfig?.quotaWeeklyReset;
+  const extras = [
+    compactMarkDone(plan.markDone.length, plan.markDoneSkipped),
+    compactGitignore(plan.gitignore, paths.configDir),
+    plan.globalConfig ? `Global settings: weekly quota reset ${reset ? `${reset.day} ${reset.time} ${reset.timezone}` : "none"}` : undefined,
+  ].filter((line): line is string => line !== undefined);
+  return confirmation(
+    "Write the backlog-chain setup?",
+    "Write the setup",
+    [
+      ...compactSettingsLines(config, context),
+      `Writes ${posix.join(paths.configDir, "chain.json")}, the guide and template in ${config.specsDir}, ${config.backlog}`,
+      ...extras,
+    ],
+    setupSummary(plan, paths, context, globalFile),
+  );
 }
 
 export type SetupResult = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] };

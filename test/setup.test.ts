@@ -22,7 +22,14 @@ import {
   setupStoppedMessage,
   configDraft,
   configFromDraft,
+  BACK_TO_CONFIRMATION,
+  MAX_COMPACT_SETTINGS,
+  SHOW_FULL_SETTINGS,
+  compactSettingsLines,
+  configConfirmation,
   configSummary,
+  settingsDifferingFromDefaults,
+  setupConfirmation,
   existingSpecIds,
   foreignBacklogMessage,
   gitignoreQuestion,
@@ -47,6 +54,7 @@ import {
   summarizeSpecsFolder,
   withGitignoreEntry,
   type Draft,
+  type ConfirmationChoice,
   type QuestionContext,
   type Questionnaire,
   type QuestionnaireState,
@@ -423,6 +431,143 @@ describe("configSummary", () => {
     expect(lines).toContain("review.enabled: on");
     expect(lines).toContain("review.model: same as the session");
     expect(lines).toContain("retry.backoffMinutes: 1, 5, 15");
+  });
+});
+
+describe("settingsDifferingFromDefaults", () => {
+  it("is empty for the defaults", () => {
+    expect(settingsDifferingFromDefaults(DEFAULT_CONFIG, context)).toEqual([]);
+  });
+
+  it("lists only the changed values, in the order of the questions", () => {
+    const config = { ...DEFAULT_CONFIG, testCommand: "sh test.sh", maxCostPerChain: 5, retry: { ...DEFAULT_CONFIG.retry, backoffMinutes: [2, 4] } };
+
+    expect(settingsDifferingFromDefaults(config, context)).toEqual([
+      "testCommand: sh test.sh",
+      "maxCostPerChain: 5",
+      "retry.backoffMinutes: 2, 4",
+    ]);
+  });
+
+  it("lists an optional value set away from its unset default", () => {
+    const config = { ...DEFAULT_CONFIG, review: { enabled: true, model: "openai/gpt-5" } };
+
+    expect(settingsDifferingFromDefaults(config, context)).toEqual(["review.model: openai/gpt-5"]);
+  });
+});
+
+describe("compactSettingsLines", () => {
+  it("says the settings are the defaults", () => {
+    expect(compactSettingsLines(DEFAULT_CONFIG, context)).toEqual(["Settings: all at their defaults"]);
+  });
+
+  it("lists the changed values under a heading", () => {
+    expect(compactSettingsLines({ ...DEFAULT_CONFIG, executor: "direct" }, context)).toEqual([
+      "Settings that differ from the defaults:",
+      "  executor: direct",
+    ]);
+  });
+
+  it("lists at most MAX_COMPACT_SETTINGS values and counts the rest", () => {
+    const config = {
+      ...DEFAULT_CONFIG,
+      backlog: "b.md",
+      specsDir: "specs",
+      testCommand: "t",
+      pointBudget: 1,
+      maxHoursPerChain: 1,
+      watchdogMinutes: 1,
+    };
+    const lines = compactSettingsLines(config, context);
+
+    expect(MAX_COMPACT_SETTINGS).toBe(4);
+    expect(lines).toHaveLength(1 + MAX_COMPACT_SETTINGS + 1);
+    expect(lines.at(-1)).toBe("  ...and 2 more (see the full settings)");
+  });
+});
+
+describe("confirmations", () => {
+  const plan: SetupPlan = { config: DEFAULT_CONFIG, markDone: [], markDoneSkipped: 0, gitignore: "leave" };
+  const choices = (confirmation: { choices: readonly { choice: ConfirmationChoice; label: string }[] }) =>
+    confirmation.choices.map((entry) => entry.label);
+
+  it("offers the setup confirmation as three choices, the confirming one first", () => {
+    const confirmation = setupConfirmation(plan, paths, context, GLOBAL);
+
+    expect(choices(confirmation)).toEqual(["Write the setup", SHOW_FULL_SETTINGS, "Cancel"]);
+    expect(confirmation.choices.map((entry) => entry.choice)).toEqual(["confirm", "show_full", "cancel"]);
+  });
+
+  it("summarizes the default setup in a few lines of the title", () => {
+    const { title } = setupConfirmation(plan, paths, context, GLOBAL);
+
+    expect(title.split("\n")).toEqual([
+      "Write the backlog-chain setup?",
+      "Settings: all at their defaults",
+      "Writes .pi/chain.json, the guide and template in docs/specs, backlog.md",
+    ]);
+  });
+
+  it("names the values that differ from the defaults in the setup title", () => {
+    const { title } = setupConfirmation({ ...plan, config: { ...DEFAULT_CONFIG, executor: "direct" } }, paths, context, GLOBAL);
+
+    expect(title).toContain("Settings that differ from the defaults:\n  executor: direct");
+  });
+
+  it("adds the extras of the plan in short lines", () => {
+    const { title } = setupConfirmation(
+      {
+        ...plan,
+        markDone: ["A", "B"],
+        markDoneSkipped: 1,
+        gitignore: "add_and_commit",
+        globalConfig: { quotaWeeklyReset: { day: "monday", time: "09:00", timezone: "UTC" } },
+      },
+      paths,
+      context,
+      GLOBAL,
+    );
+
+    expect(title).toContain("2 existing spec(s) recorded as done; 1 invalid not recorded");
+    expect(title).toContain(".gitignore: add .pi/chain/ and commit it alone");
+    expect(title).toContain("Global settings: weekly quota reset monday 09:00 UTC");
+    expect(title).not.toContain(GLOBAL);
+  });
+
+  it("says a .gitignore line is not committed", () => {
+    expect(setupConfirmation({ ...plan, gitignore: "add" }, paths, context, GLOBAL).title).toContain(
+      ".gitignore: add .pi/chain/, not committed",
+    );
+  });
+
+  it("says no global reset was chosen", () => {
+    expect(setupConfirmation({ ...plan, globalConfig: {} }, paths, context, GLOBAL).title).toContain(
+      "Global settings: weekly quota reset none",
+    );
+  });
+
+  it("opens the complete setup summary, with the way back first", () => {
+    const { full } = setupConfirmation(plan, paths, context, GLOBAL);
+
+    expect(full.title).toContain("Write the backlog-chain setup?");
+    expect(full.options[0]).toBe(BACK_TO_CONFIRMATION);
+    expect(full.options.slice(1)).toEqual(setupSummary(plan, paths, context, GLOBAL));
+  });
+
+  it("offers the config confirmation as three choices with the changed values in the title", () => {
+    const confirmation = configConfirmation({ ...DEFAULT_CONFIG, maxCostPerChain: 5 }, context, ".pi/chain.json");
+
+    expect(choices(confirmation)).toEqual(["Save the settings", SHOW_FULL_SETTINGS, "Cancel"]);
+    expect(confirmation.title).toBe(
+      "Save these settings to .pi/chain.json?\nSettings that differ from the defaults:\n  maxCostPerChain: 5",
+    );
+  });
+
+  it("opens every option of the config in the full settings", () => {
+    const config = { ...DEFAULT_CONFIG, maxCostPerChain: 5 };
+    const { full } = configConfirmation(config, context, ".pi/chain.json");
+
+    expect(full.options).toEqual([BACK_TO_CONFIRMATION, ...configSummary(config, context)]);
   });
 });
 

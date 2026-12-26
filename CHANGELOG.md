@@ -27,5 +27,6 @@ All notable changes to this package are documented here. Pi shows the entries ne
 
 ### Changed
 
+- The confirmations of `/backlog-chain-setup` and `/backlog-chain-config` no longer hide their choices on a terminal of 24 rows: each is a short list ("Write the setup" / "Save the settings", "Show the full settings", "Cancel") with a compact summary in the title (only the settings that differ from the defaults, the files to write and the extras); "Show the full settings" opens the complete list and returns to the choice.
 - Setup checks `.pi/chain/state.json` before its first question: an unreadable or invalid file stops `/backlog-chain-setup` with the error and writes nothing, instead of failing after the confirmation. The same check still runs before writing.
 - A project without `.pi/chain.json` is no longer read as "defaults": every command except `/backlog-chain-setup` requires the setup first.
