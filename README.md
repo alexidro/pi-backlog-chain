@@ -31,7 +31,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | `pi-subagents` executor (detected over its event-bus RPC) | Done |
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Working (awaiting the operator's manual check) |
 | Listening mode and lock | Done |
-| Control commands (stop, freeze, thaw, note) | Working (awaiting the operator's manual check) |
+| Control commands (stop, freeze, thaw, note) | Done |
 | Retries, quota handling, watchdog, tmux launcher | Planned |
 | JSONL logs, `/backlog-chain-log`, `/backlog-chain-digest` | Planned |
 

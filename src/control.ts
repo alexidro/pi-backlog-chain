@@ -3,6 +3,7 @@ import { writeAtomic, type ChainPaths, type FileSystem } from "./files.ts";
 import { isValidId } from "./item.ts";
 import type { ListeningState } from "./listening.ts";
 import type { SessionMarker } from "./marker.ts";
+import { currentBatch } from "./report.ts";
 import { parseState, type ChainState, type ItemState } from "./state.ts";
 
 const chainDir = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain");
@@ -414,4 +415,97 @@ export function noteDelivery(view: ChainView, frozen: boolean, idle: boolean): N
   if (frozen) return "for_thaw";
   if (!liveBatch(view) || !LIVE_BATCH_STATES.has(view.state)) return undefined;
   return idle ? "next_turn" : "steer";
+}
+
+/**
+ * True when a chain that stops or pauses on an error keeps its lock: a frozen chain does, and so does one whose
+ * freeze file is still being written (it is frozen as soon as the write succeeds; `freezeChain` gives the lock back
+ * if the write fails).
+ */
+export const stopKeepsLock = (state: ListeningState, freezing: boolean): boolean => state === "frozen" || freezing;
+
+/** What `shutdownKeepsLock` needs to know about the shutting-down session. */
+export interface ShutdownLockInput {
+  readonly reason: string;
+  readonly state: ListeningState;
+  readonly thawing: boolean;
+  readonly freeze: ControlFile<FreezeRecord>;
+  readonly pid: number;
+}
+
+/**
+ * True when a session shutdown keeps the chain lock with this process. A new session is the chain's next batch (or
+ * the operator leaving); a real quit gives the lock back. Any other replacement (`/resume`, `/fork`, `/reload`) keeps
+ * it while the chain is frozen or thawing, and while the freeze file names this process: the freezing process may
+ * have moved to another session and leave that one too, which does not know the chain is frozen.
+ */
+export function shutdownKeepsLock(input: ShutdownLockInput): boolean {
+  const { reason, state, thawing, freeze, pid } = input;
+  if (reason === "new") return true;
+  if (reason === "quit") return false;
+  return state === "frozen" || thawing || (freeze.kind === "present" && freeze.value.pid === pid);
+}
+
+/** What the empty queue does after a chain step, given the stop flag as read at that moment. */
+export type EmptyQueueOutcome = "listen" | "pause";
+
+/**
+ * A step that ends with nothing ready listens, unless `/backlog-chain-stop` was typed while it ran: then the chain
+ * pauses (grey) instead of showing a green `listening` the operator asked to end. A stop flag that exists but is
+ * malformed pauses too: `/backlog-chain-start` removes it.
+ */
+export const emptyQueueOutcome = (stop: ControlFile<StopFlag>): EmptyQueueOutcome => (stop.kind === "absent" ? "listen" : "pause");
+
+/** What `/backlog-chain-thaw` needs to know about this process to decide whether it can start. */
+export interface ThawView {
+  readonly marker: SessionMarker["kind"] | undefined;
+  readonly cycleRunning: boolean;
+  readonly chainActive: boolean;
+  readonly state: ListeningState;
+  /** Another `/backlog-chain-thaw` of this process is already checking the freeze file or switching sessions. */
+  readonly thawing: boolean;
+  /** The agent of the current session is idle. */
+  readonly idle: boolean;
+}
+
+/** Why `/backlog-chain-thaw` is refused before it reads the freeze file, or undefined when it can run. */
+export function thawRefusal(view: ThawView): string | undefined {
+  if (view.thawing) return `${THAW_COMMAND} refused: a thaw is already in progress`;
+  if (view.marker === "analysis") return `${THAW_COMMAND} refused: this is an analysis session. Run it in the terminal of the chain.`;
+  if (view.cycleRunning || view.chainActive || view.state === "listening") {
+    return `${THAW_COMMAND} refused: the chain runs in this session`;
+  }
+  if (!view.idle) return `${THAW_COMMAND} ignored: a run is still going in this session; run it again when the run is over`;
+  return undefined;
+}
+
+/** What Pi's startup tells the operator about a chain left unfinished, and the command it pre-fills. */
+export interface ResumeOffer {
+  readonly message: string;
+  readonly level: "warning" | "error";
+  /** The command put in the editor; undefined when the chain cannot resume until the operator fixes something. */
+  readonly command?: string;
+}
+
+/** The startup notice for a frozen chain, an invalid freeze file, or a batch interrupted by an earlier Pi process. */
+export function resumeOffer(state: ChainState, freeze: ControlFile<FreezeRecord>, paths: ChainPaths): ResumeOffer | undefined {
+  if (freeze.kind === "invalid") {
+    return { message: `The backlog chain cannot resume: ${invalidFreezeMessage(paths, freeze.errors)}.`, level: "error" };
+  }
+  if (freeze.kind === "present") {
+    const open = openItems(state, freeze.value.items.map((entry) => entry.id));
+    const items = open.length > 0 ? `${open.join(", ")} in progress` : "no item left open";
+    return {
+      message: `The backlog chain is frozen (${items}). Press Enter to run ${THAW_COMMAND} and resume the frozen session.`,
+      level: "warning",
+      command: THAW_COMMAND,
+    };
+  }
+  const interrupted = currentBatch(state);
+  if (interrupted.length === 0) return undefined;
+  return {
+    message: `The backlog chain was interrupted (${interrupted.join(", ")} in progress). Press Enter to run ${START_COMMAND} and resume it.`,
+    level: "warning",
+    command: START_COMMAND,
+  };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   appendNote,
+  emptyQueueOutcome,
   fileExists,
   freezeFileName,
   freezePath,
@@ -22,13 +23,17 @@ import {
   readStopFlag,
   removeFreeze,
   removeStopFlag,
+  resumeOffer,
   serializeFreeze,
   serializeStopFlag,
   settledRunGoesOn,
+  shutdownKeepsLock,
   stepControl,
   stopAction,
   stopFileName,
+  stopKeepsLock,
   stopPath,
+  thawRefusal,
   thawResumeMessage,
   withFreshItems,
   withFrozenNote,
@@ -41,6 +46,7 @@ import {
   type FreezeRecord,
   type StepControlInput,
   type StopFlag,
+  type ThawView,
 } from "../src/control.ts";
 import type { ChainPaths } from "../src/files.ts";
 import { setItemState } from "../src/state.ts";
@@ -547,5 +553,133 @@ describe("noteDelivery", () => {
     expect(noteDelivery(view({ chainActive: false, state: "paused" }), false, true)).toBeUndefined();
     expect(noteDelivery(view({ state: "closing" }), false, true)).toBeUndefined();
     expect(noteDelivery(view({ state: "frozen", chainActive: false }), false, true)).toBeUndefined();
+  });
+});
+
+describe("emptyQueueOutcome", () => {
+  it("listens when the queue ends empty and no stop was typed meanwhile", () => {
+    expect(emptyQueueOutcome({ kind: "absent" })).toBe("listen");
+  });
+
+  it("pauses when /backlog-chain-stop was typed while the step ran", () => {
+    expect(emptyQueueOutcome({ kind: "present", value: flag })).toBe("pause");
+  });
+
+  it("pauses on a malformed stop flag, which /backlog-chain-start removes", () => {
+    expect(emptyQueueOutcome({ kind: "invalid", errors: ["bad"] })).toBe("pause");
+  });
+});
+
+describe("stopKeepsLock", () => {
+  it("keeps the lock of a frozen chain", () => {
+    expect(stopKeepsLock("frozen", false)).toBe(true);
+  });
+
+  it("keeps the lock while the freeze file is being written, before the state is frozen", () => {
+    expect(stopKeepsLock("paused", true)).toBe(true);
+    expect(stopKeepsLock("running", true)).toBe(true);
+  });
+
+  it("gives the lock back otherwise", () => {
+    expect(stopKeepsLock("running", false)).toBe(false);
+    expect(stopKeepsLock("paused", false)).toBe(false);
+  });
+});
+
+describe("shutdownKeepsLock", () => {
+  const present = (pid: number): ControlFile<FreezeRecord> => ({ kind: "present", value: record({ pid }) });
+  const input = (overrides: Partial<Parameters<typeof shutdownKeepsLock>[0]> = {}) => ({
+    reason: "resume",
+    state: "paused" as const,
+    thawing: false,
+    freeze: { kind: "absent" } as ControlFile<FreezeRecord>,
+    pid: 4242,
+    ...overrides,
+  });
+
+  it("keeps the lock for the chain's own new session and gives it back on a quit", () => {
+    expect(shutdownKeepsLock(input({ reason: "new" }))).toBe(true);
+    expect(shutdownKeepsLock(input({ reason: "quit", state: "frozen", freeze: present(4242) }))).toBe(false);
+  });
+
+  it("keeps it across the replacement of a frozen or thawing session", () => {
+    expect(shutdownKeepsLock(input({ state: "frozen" }))).toBe(true);
+    expect(shutdownKeepsLock(input({ thawing: true }))).toBe(true);
+  });
+
+  it("keeps it when leaving a later session while the freeze file names this process", () => {
+    expect(shutdownKeepsLock(input({ reason: "resume", freeze: present(4242) }))).toBe(true);
+    expect(shutdownKeepsLock(input({ reason: "fork", freeze: present(4242) }))).toBe(true);
+  });
+
+  it("gives it back when the freeze file names another process, is absent or invalid", () => {
+    expect(shutdownKeepsLock(input({ freeze: present(7) }))).toBe(false);
+    expect(shutdownKeepsLock(input())).toBe(false);
+    expect(shutdownKeepsLock(input({ freeze: { kind: "invalid", errors: ["bad"] } }))).toBe(false);
+  });
+});
+
+describe("thawRefusal", () => {
+  const thawView = (overrides: Partial<ThawView> = {}): ThawView => ({
+    marker: undefined,
+    cycleRunning: false,
+    chainActive: false,
+    state: "paused",
+    thawing: false,
+    idle: true,
+    ...overrides,
+  });
+
+  it("lets a thaw run from an idle session where the chain does not run", () => {
+    expect(thawRefusal(thawView())).toBeUndefined();
+    expect(thawRefusal(thawView({ marker: "batch", state: "frozen" }))).toBeUndefined();
+  });
+
+  it("refuses a second thaw while the first is in progress", () => {
+    expect(thawRefusal(thawView({ thawing: true }))).toBe("/backlog-chain-thaw refused: a thaw is already in progress");
+  });
+
+  it("refuses in an analysis session, where the chain runs, and while a run is going", () => {
+    expect(thawRefusal(thawView({ marker: "analysis" }))).toContain("analysis session");
+    expect(thawRefusal(thawView({ cycleRunning: true }))).toContain("the chain runs in this session");
+    expect(thawRefusal(thawView({ chainActive: true }))).toContain("the chain runs in this session");
+    expect(thawRefusal(thawView({ state: "listening" }))).toContain("the chain runs in this session");
+    expect(thawRefusal(thawView({ idle: false }))).toContain("a run is still going");
+  });
+});
+
+describe("resumeOffer", () => {
+  it("offers the thaw of a frozen chain, naming the open items", () => {
+    const offer = resumeOffer(stateWith({ "A-1": "in_progress" }), { kind: "present", value: record() }, paths);
+    expect(offer).toEqual({
+      message: "The backlog chain is frozen (A-1 in progress). Press Enter to run /backlog-chain-thaw and resume the frozen session.",
+      level: "warning",
+      command: "/backlog-chain-thaw",
+    });
+  });
+
+  it("says no item is left open when the frozen batch was recorded", () => {
+    const offer = resumeOffer(stateWith({ "A-1": "done" }), { kind: "present", value: record() }, paths);
+    expect(offer?.message).toContain("frozen (no item left open)");
+  });
+
+  it("reports an invalid freeze file as an error without a command", () => {
+    const offer = resumeOffer(stateWith({}), { kind: "invalid", errors: ["bad"] }, paths);
+    expect(offer?.level).toBe("error");
+    expect(offer?.message).toContain("cannot resume: invalid .pi/chain/freeze.json (bad)");
+    expect(offer?.command).toBeUndefined();
+  });
+
+  it("offers /backlog-chain-start for a batch an earlier Pi process left in progress", () => {
+    const offer = resumeOffer(stateWith({ "B-2": "in_progress", "A-1": "in_progress" }), { kind: "absent" }, paths);
+    expect(offer).toEqual({
+      message: "The backlog chain was interrupted (A-1, B-2 in progress). Press Enter to run /backlog-chain-start and resume it.",
+      level: "warning",
+      command: "/backlog-chain-start",
+    });
+  });
+
+  it("offers nothing when no batch is open", () => {
+    expect(resumeOffer(stateWith({ "A-1": "done" }), { kind: "absent" }, paths)).toBeUndefined();
   });
 });
