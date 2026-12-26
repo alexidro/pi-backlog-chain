@@ -125,7 +125,7 @@ import {
   configFromDraft,
   configConfirmation,
   existingSpecIds,
-  foreignBacklogMessage,
+  foreignBacklogTitle,
   gitignoreQuestion,
   globalConfigFromDraft,
   globalDraft,
@@ -133,12 +133,14 @@ import {
   isForeignBacklog,
   loadSetupState,
   notInitializedAction,
+  notInitializedTitle,
   promptFor,
   readSpecsFolder,
   serializeConfig,
   setupDoneReport,
   setupStoppedMessage,
   setupConfirmation,
+  setupIntroTitle,
   specCount,
   specFilesWithInvalidName,
   specsElsewhereNotice,
@@ -500,7 +502,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
     }
     const useDefaults = "Use defaults";
     const stepByStep = "Configure step by step";
-    const shortcut = await ctx.ui.select("Set up backlog-chain in this project", [useDefaults, stepByStep, CANCEL]);
+    const shortcut = await ctx.ui.select(setupIntroTitle(CONFIG_DIR_NAME), [useDefaults, stepByStep, CANCEL]);
     if (shortcut !== useDefaults && shortcut !== stepByStep) return setupCancelled(ctx);
 
     const context = await questionContext(ctx, "default", services);
@@ -546,7 +548,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
       const { backlog } = configFromDraft(draft, CONFIG_DIR_NAME);
       if (!isForeignBacklog(await files.readText(join(paths.root, backlog)))) break;
       const label = await ctx.ui.select(
-        `${foreignBacklogMessage(backlog)}.`,
+        foreignBacklogTitle(backlog),
         BACKLOG_FILE_CHOICES.map((entry) => entry.label),
       );
       const choice = BACKLOG_FILE_CHOICES.find((entry) => entry.label === label)?.choice ?? "cancel";
@@ -599,7 +601,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
 
 /** Offers the setup in a project that is not initialized; `not_initialized` when the operator cancels it. */
 async function offerSetup(ctx: ExtensionCommandContext, services: SetupServices): Promise<SetupOutcome> {
-  const choice = await ctx.ui.select("This project is not initialized for backlog-chain.", [RUN_SETUP, CANCEL]);
+  const choice = await ctx.ui.select(notInitializedTitle(CONFIG_DIR_NAME), [RUN_SETUP, CANCEL]);
   return choice === RUN_SETUP ? runSetup(ctx, services) : "not_initialized";
 }
 

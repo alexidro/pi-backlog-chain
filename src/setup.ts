@@ -47,6 +47,12 @@ export interface Question {
   readonly key: string;
   readonly topic: string;
   readonly text: string;
+  /**
+   * What the setting is and does, in plain words with an example: 1 to 3 lines of at most `MAX_HELP_LINE_LENGTH`
+   * characters, shown in the prompt under the question. A choice question with a long list of options keeps to
+   * `MAX_CHOICE_HELP_LINES`, and its prompt drops the help lines that would push the options off a terminal of 24 rows.
+   */
+  readonly help: readonly string[];
   readonly kind: AnswerKind;
   /** Shown for an unset optional field. */
   readonly unsetLabel?: string;
@@ -77,6 +83,32 @@ export type SetupPrompt =
   | { readonly kind: "input"; readonly title: string }
   | { readonly kind: "select"; readonly title: string; readonly options: readonly string[] };
 
+/** Longest line of a question's help, so a prompt fits a terminal of 80 columns without wrapping. */
+export const MAX_HELP_LINE_LENGTH = 78;
+
+/** Longest help of a choice question with a long list of options (`review.model`), for a terminal of 24 rows. */
+export const MAX_CHOICE_HELP_LINES = 2;
+
+/**
+ * Lines of a `select` dialog that fit a terminal of 24 rows next to Pi's own frame (borders, spacing, key hints and a
+ * three-line footer): the lines of the title plus the lines of the visible options. Pi's selector shows ten options
+ * and adds a line with the position when there are more.
+ */
+export const SELECT_ROWS_BUDGET = 13;
+const SELECT_VISIBLE_OPTIONS = 10;
+
+/**
+ * The title of a choice question, cut to fit `SELECT_ROWS_BUDGET` next to its options: the heading and the question
+ * always stay, then the instruction, then the help from its first line. A long list of options (many models) leaves
+ * no room for the help.
+ */
+function selectTitle(head: readonly string[], help: readonly string[], instruction: string, error: readonly string[], optionCount: number) {
+  const optionRows = Math.min(optionCount, SELECT_VISIBLE_OPTIONS) + (optionCount > SELECT_VISIBLE_OPTIONS ? 1 : 0);
+  const room = SELECT_ROWS_BUDGET - optionRows - head.length - error.length;
+  if (room <= 0) return [...head, ...error];
+  return [...head, ...help.slice(0, room - 1), instruction, ...error];
+}
+
 const getAt = (draft: Draft, key: string): unknown =>
   key.split(".").reduce<unknown>((value, part) => (isRecord(value) ? value[part] : undefined), draft);
 
@@ -105,25 +137,108 @@ const plainChoices = (values: readonly string[]) => () => values.map((value) => 
 
 /** One question per option of `.pi/chain.json`, grouped by topic. */
 export const CONFIG_QUESTIONS: readonly Question[] = [
-  { key: "backlog", topic: PATHS, text: "Generated backlog view (a project-relative file)", kind: "text" },
-  { key: "specsDir", topic: PATHS, text: "Folder of the item specs", kind: "text" },
-  { key: "analystStagingDir", topic: PATHS, text: "Folder of the analyst drafts not yet promoted to specs", kind: "text" },
-  { key: "logsDir", topic: PATHS, text: "Folder of the chain logs", kind: "text" },
-  { key: "testCommand", topic: PATHS, text: "Command that verifies an item", kind: "text" },
-  { key: "pointBudget", topic: BATCHES, text: "Maximum points per session (S = 1, M = 3, L = 8)", kind: "number" },
-  { key: "maxHoursPerChain", topic: BATCHES, text: "Hours after which the chain pauses", kind: "number" },
+  {
+    key: "backlog",
+    topic: PATHS,
+    text: "Generated backlog view (a project-relative file)",
+    help: [
+      "The file where the chain lists your items and their state, for example",
+      "backlog.md. The chain generates it and rewrites it: do not edit it by hand.",
+    ],
+    kind: "text",
+  },
+  {
+    key: "specsDir",
+    topic: PATHS,
+    text: "Folder of the item specs",
+    help: [
+      "The folder with one .md file per work item, for example docs/specs.",
+      "Only the files in this folder are read as items.",
+    ],
+    kind: "text",
+  },
+  {
+    key: "analystStagingDir",
+    topic: PATHS,
+    text: "Folder of the analyst drafts not yet promoted to specs",
+    help: [
+      "Where analysis sessions save draft specs that you have not approved yet.",
+      "An approved draft moves to the specs folder. For example .pi/chain/staging.",
+    ],
+    kind: "text",
+  },
+  {
+    key: "logsDir",
+    topic: PATHS,
+    text: "Folder of the chain logs",
+    help: [
+      "Folder for the chain's run logs, for example .pi/chain/logs.",
+      "Not used yet: the logs are planned.",
+    ],
+    kind: "text",
+  },
+  {
+    key: "testCommand",
+    topic: PATHS,
+    text: "Command that verifies an item",
+    help: [
+      "The command the chain runs after each item to check it works, for example",
+      "npm test. An item is accepted only if the command passes.",
+    ],
+    kind: "text",
+  },
+  {
+    key: "pointBudget",
+    topic: BATCHES,
+    text: "Maximum points per session (S = 1, M = 3, L = 8)",
+    help: [
+      "How much work fits in one session. S items count 1, M items 3, L items 8.",
+      "So 6 means for example two M items, or six S items (from the same area).",
+      "A bigger number puts more items in each session.",
+    ],
+    kind: "number",
+  },
+  {
+    key: "maxHoursPerChain",
+    topic: BATCHES,
+    text: "Hours after which the chain pauses",
+    help: [
+      "For example 10. When the chain has been working this long it pauses: nothing",
+      "is lost and you can start it again. Not enforced yet.",
+    ],
+    kind: "number",
+  },
   {
     key: "maxCostPerChain",
     topic: BATCHES,
     text: "Cost in USD after which the chain pauses (none for no cap)",
+    help: [
+      "For example 50. When the runs have cost this much the chain pauses: nothing is",
+      "lost. Type none for no limit. Not enforced yet.",
+    ],
     kind: "optional_number",
     unsetLabel: "none",
   },
-  { key: "executor", topic: EXECUTION, text: "Execution backend", kind: "choice", choices: plainChoices(EXECUTORS) },
+  {
+    key: "executor",
+    topic: EXECUTION,
+    text: "Execution backend",
+    help: [
+      "Who does the work in each session. direct: the session itself writes the",
+      "code. pi-subagents: it directs separate analyst, worker and reviewer agents",
+      "(needs that extension). auto: pi-subagents if installed, otherwise direct.",
+    ],
+    kind: "choice",
+    choices: plainChoices(EXECUTORS),
+  },
   {
     key: "agents.analyst",
     topic: EXECUTION,
     text: "Agent for the analyst role",
+    help: [
+      "Name of the agent that studies an item before it is built, for example",
+      "scout. Used only by the pi-subagents executor.",
+    ],
     kind: "text",
     suggestions: discoveredAgents,
     applies: notDirect,
@@ -132,6 +247,10 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     key: "agents.worker",
     topic: EXECUTION,
     text: "Agent for the worker role",
+    help: [
+      "Name of the agent that writes the code of an item, for example worker.",
+      "Used only by the pi-subagents executor.",
+    ],
     kind: "text",
     suggestions: discoveredAgents,
     applies: notDirect,
@@ -140,6 +259,10 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     key: "agents.reviewer",
     topic: EXECUTION,
     text: "Agent for the reviewer role",
+    help: [
+      "Name of the agent that reviews the code while an item is being built, for",
+      "example reviewer. Used only by the pi-subagents executor.",
+    ],
     kind: "text",
     suggestions: discoveredAgents,
     applies: notDirect,
@@ -148,6 +271,10 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     key: "review.enabled",
     topic: REVIEW,
     text: "Final review of each item by the extension",
+    help: [
+      "After each item, a separate read-only reviewer checks the changes against",
+      "the spec; the item is accepted only if it approves. Off: only tests decide.",
+    ],
     kind: "choice",
     choices: () => [
       { label: "on", value: true },
@@ -159,6 +286,10 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     key: "review.model",
     topic: REVIEW,
     text: "Model of the final reviewer",
+    help: [
+      "The AI model that does the final review, as provider/id. 'same as the",
+      "session' uses the model of this Pi session.",
+    ],
     kind: "choice",
     unsetLabel: SAME_AS_SESSION,
     choices: (context) => [
@@ -170,6 +301,10 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     key: "review.thinking",
     topic: REVIEW,
     text: "Thinking effort of the final reviewer",
+    help: [
+      "How hard the final reviewer thinks before answering. Higher is slower and",
+      "costs more. 'same as the session' keeps this session's level.",
+    ],
     kind: "choice",
     unsetLabel: SAME_AS_SESSION,
     choices: () => [
@@ -177,20 +312,65 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
       ...THINKING_LEVELS.map((level) => ({ label: level, value: level })),
     ],
   },
-  { key: "watcher.debounceSeconds", topic: RETRIES, text: "Seconds to wait after the last spec change", kind: "number" },
-  { key: "watcher.fallbackPollMinutes", topic: RETRIES, text: "Minutes between safety polls of the specs", kind: "number" },
-  { key: "watchdogMinutes", topic: RETRIES, text: "Minutes without progress after which a session is hung", kind: "number" },
-  { key: "retry.maxAttempts", topic: RETRIES, text: "Attempts before an item fails", kind: "number" },
+  {
+    key: "watcher.debounceSeconds",
+    topic: RETRIES,
+    text: "Seconds to wait after the last spec change",
+    help: [
+      "While it waits for new specs, the chain reacts to file changes. It waits",
+      "this many seconds after the last change, so a file still being saved is not",
+      "read half-written. For example 5.",
+    ],
+    kind: "number",
+  },
+  {
+    key: "watcher.fallbackPollMinutes",
+    topic: RETRIES,
+    text: "Minutes between safety polls of the specs",
+    help: [
+      "Every this many minutes the chain also checks the specs folder on its own,",
+      "in case a file change went unnoticed. A safety net; 5 is fine.",
+    ],
+    kind: "number",
+  },
+  {
+    key: "watchdogMinutes",
+    topic: RETRIES,
+    text: "Minutes without progress after which a session is hung",
+    help: [
+      "A session with no progress for this many minutes is considered hung and",
+      "treated like a crash. For example 30. Not enforced yet.",
+    ],
+    kind: "number",
+  },
+  {
+    key: "retry.maxAttempts",
+    topic: RETRIES,
+    text: "Attempts before an item fails",
+    help: [
+      "How many times the chain tries an item before marking it failed, for",
+      "example 3. A failed item holds back the items that depend on it. Not used yet.",
+    ],
+    kind: "number",
+  },
   {
     key: "retry.backoffMinutes",
     topic: RETRIES,
     text: "Minutes to wait before each retry, comma-separated (the last one repeats)",
+    help: [
+      "For example 1, 5, 15: wait 1 minute before the second try, 5 before the third,",
+      "15 before every later one (the last number repeats). Not used yet.",
+    ],
     kind: "number_list",
   },
   {
     key: "retry.quotaPollMinutes",
     topic: RETRIES,
     text: "Minutes between retries when a quota block gives no reset time",
+    help: [
+      "When your AI account runs out of quota and the error gives no reset time,",
+      "the chain tries again every this many minutes. For example 30. Not used yet.",
+    ],
     kind: "number",
   },
 ];
@@ -227,6 +407,10 @@ export const GLOBAL_QUESTIONNAIRE: Questionnaire = {
       key: "quotaWeeklyReset.day",
       topic: GLOBAL_TOPIC,
       text: "Day of the week your account's quota resets",
+    help: [
+      "Your AI usage limit resets once a week. With the day and time, the chain knows",
+      "when to resume after a quota block. Skip it if unsure. Not used yet.",
+    ],
       kind: "choice",
       unsetLabel: SKIP_RESET,
       choices: () => [{ label: SKIP_RESET, value: undefined }, ...WEEKDAYS.map((day) => ({ label: day, value: day }))],
@@ -235,6 +419,9 @@ export const GLOBAL_QUESTIONNAIRE: Questionnaire = {
       key: "quotaWeeklyReset.time",
       topic: GLOBAL_TOPIC,
       text: "Time of the reset (HH:MM, 24-hour)",
+    help: [
+      "The time of day of that weekly reset, in 24-hour format, for example 09:00.",
+    ],
       kind: "text",
       applies: hasResetDay,
     },
@@ -242,6 +429,10 @@ export const GLOBAL_QUESTIONNAIRE: Questionnaire = {
       key: "quotaWeeklyReset.timezone",
       topic: GLOBAL_TOPIC,
       text: "Time zone of the reset",
+    help: [
+      "The time zone of that time, for example Europe/Rome. The default is your",
+      "computer's time zone.",
+    ],
       kind: "text",
       applies: hasResetDay,
     },
@@ -303,17 +494,19 @@ export function promptFor(
   const question = questionnaire.questions[state.position];
   if (!question) return undefined;
   const current = getAt(state.draft, question.key);
-  const error = state.error ? `\nInvalid answer: ${state.error}` : "";
-  const heading = `${question.topic} · ${question.key}\n${question.text}`;
+  const error = state.error ? [`Invalid answer: ${state.error}`] : [];
+  const heading = [`${question.topic} · ${question.key}`, question.text];
   if (question.kind === "choice") {
-    return { kind: "select", title: `${heading}${error}`, options: selectOptions(question, current, context) };
+    const instruction = `Pick one. The first option is the ${context.valueLabel} value.`;
+    const options = selectOptions(question, current, context);
+    return { kind: "select", title: selectTitle(heading, question.help, instruction, error, options.length).join("\n"), options };
   }
-  const shown = formatValue(question, current, context);
   const suggestions = question.suggestions?.(context) ?? [];
-  const offered = suggestions.length > 0 ? `\nAvailable: ${suggestions.join(", ")}; or type another name` : "";
+  const offered = suggestions.length > 0 ? [`Available: ${suggestions.join(", ")}; or type another name`] : [];
+  const shown = `${capitalize(context.valueLabel)}: ${formatValue(question, current, context)}`;
   return {
     kind: "input",
-    title: `${heading}${offered}\n${capitalize(context.valueLabel)}: ${shown} (press Enter to keep it)${error}`,
+    title: [...heading, ...question.help, ...offered, shown, "Type a new value, or press Enter to keep it.", ...error].join("\n"),
   };
 }
 
@@ -456,15 +649,24 @@ export const SHOW_FULL_SETTINGS = "Show the full settings";
 export const BACK_TO_CONFIRMATION = "Back to the choice";
 const CANCEL_LABEL = "Cancel";
 
-function confirmation(question: string, confirmLabel: string, compact: readonly string[], fullLines: readonly string[]): Confirmation {
+function confirmation(
+  question: string,
+  whatItDoes: string,
+  confirmLabel: string,
+  compact: readonly string[],
+  fullLines: readonly string[],
+): Confirmation {
   return {
-    title: [question, ...compact].join("\n"),
+    title: [question, whatItDoes, ...compact].join("\n"),
     choices: [
       { choice: "confirm", label: confirmLabel },
       { choice: "show_full", label: SHOW_FULL_SETTINGS },
       { choice: "cancel", label: CANCEL_LABEL },
     ],
-    full: { title: `${question}\nFull settings (nothing is written yet)`, options: [BACK_TO_CONFIRMATION, ...fullLines] },
+    full: {
+      title: `${question}\nFull settings (nothing is written yet). Pick any line to go back.`,
+      options: [BACK_TO_CONFIRMATION, ...fullLines],
+    },
   };
 }
 
@@ -472,6 +674,7 @@ function confirmation(question: string, confirmLabel: string, compact: readonly 
 export function configConfirmation(config: ChainConfig, context: QuestionContext, configFile: string): Confirmation {
   return confirmation(
     `Save these settings to ${configFile}?`,
+    `"Save the settings" rewrites ${configFile} only; specs and state are not touched.`,
     "Save the settings",
     compactSettingsLines(config, context),
     configSummary(config, context),
@@ -537,12 +740,16 @@ export function specsFolderTitle(specsDir: string, summary: SpecsFolderSummary):
     `- ${summary.withMetadata.length} with backlog-chain metadata;`,
     `- ${summary.withoutMetadata.length} without metadata: they would all be treated as ready work items, including work already done;`,
     `- ${summary.invalid.length} invalid.`,
+    "Every .md file in this folder would be read as a work item. What should the setup do?",
   ].join("\n");
 }
 
 /** The warning about specs outside `specsDir`. */
 export const specsElsewhereNotice = (specsDir: string): string =>
-  `Only the files in ${specsDir} are read as work items. Existing specs elsewhere in the project are neither used nor converted.`;
+  [
+    `Only the files in ${specsDir} are read as work items. Existing specs elsewhere in the project are neither used nor converted.`,
+    "Continue goes on with the setup (nothing is written yet); Cancel stops it.",
+  ].join("\n");
 
 /**
  * The ids recorded as done by "mark the existing files as done": the valid specs whose name is a valid id. Invalid
@@ -579,6 +786,13 @@ export const BACKLOG_FILE_CHOICES: readonly { readonly choice: BacklogFileChoice
 ];
 
 /** Why a backlog path cannot be used: the file there was not generated by the chain. */
+/** The foreign backlog dialog: the problem, and what each choice does. */
+export const foreignBacklogTitle = (backlog: string): string =>
+  [
+    `${foreignBacklogMessage(backlog)}.`,
+    "Choose another path (the setup asks for it) or cancel; the existing file is never touched.",
+  ].join("\n");
+
 export const foreignBacklogMessage = (backlog: string): string =>
   `${backlog} already exists and was not generated by backlog-chain: the setup does not overwrite it`;
 
@@ -612,14 +826,19 @@ export function gitignoreQuestion(
   };
   const title = [
     `${entry} holds local files (state, logs, drafts and lock). Add it to .gitignore?`,
-    "A changed .gitignore must be committed before the chain starts.",
+    "These files belong to this machine and change all the time, so they should",
+    "stay out of git: a line in .gitignore makes git skip them.",
+    "A changed .gitignore must be committed before the chain starts: the chain",
+    "does not start while a file you changed is uncommitted.",
     ...(notOffered[git] ? [notOffered[git]] : []),
   ].join("\n");
   const choices: { choice: GitignoreChoice; label: string }[] = [
-    { choice: "leave", label: "Leave .gitignore as it is" },
-    { choice: "add", label: "Add the line" },
+    { choice: "leave", label: "Leave .gitignore as it is (you can add the line later by hand)" },
+    { choice: "add", label: "Add the line (you commit .gitignore yourself)" },
   ];
-  if (git === "clean") choices.push({ choice: "add_and_commit", label: "Add the line and commit it" });
+  if (git === "clean") {
+    choices.push({ choice: "add_and_commit", label: "Add the line and commit it (a commit with .gitignore alone)" });
+  }
   return { title, choices };
 }
 
@@ -773,6 +992,7 @@ export function setupConfirmation(plan: SetupPlan, paths: ChainPaths, context: Q
   ].filter((line): line is string => line !== undefined);
   return confirmation(
     "Write the backlog-chain setup?",
+    `"Write the setup" creates these files now; nothing has been written yet.`,
     "Write the setup",
     [
       ...compactSettingsLines(config, context),
@@ -893,6 +1113,27 @@ export const NO_LONGER_INITIALIZED_MESSAGE =
  * wake-up, the next step after a batch) may run with nobody at the keyboard: it stops the chain without a dialog.
  * One typed by hand offers the setup, or only reports it without a UI.
  */
+/** The first dialog of the setup: what it creates and what each choice means. */
+export const setupIntroTitle = (configDir: string): string =>
+  [
+    "Set up backlog-chain in this project",
+    `The setup creates ${posix.join(configDir, "chain.json")} (the settings), a specs folder with a`,
+    "guide and a template, and backlog.md (the list of items). Nothing is written",
+    "before the final confirmation.",
+    "- Use defaults: nothing more is asked (change it later: /backlog-chain-config)",
+    `- Configure step by step: up to ${CONFIG_QUESTIONS.length} questions, each one explained`,
+    "- Cancel: nothing is written",
+  ].join("\n");
+
+/** The dialog that offers the setup when a command needs an initialized project. */
+export const notInitializedTitle = (configDir: string): string =>
+  [
+    "This project is not initialized for backlog-chain.",
+    `It has no ${posix.join(configDir, "chain.json")} yet, so the command you typed cannot run.`,
+    "Run setup now: asks a few questions, then your command goes on.",
+    "Cancel: nothing is written and the command does not run.",
+  ].join("\n");
+
 export type NotInitializedAction = "stop_chain" | "offer_setup" | "report";
 
 export function notInitializedAction(dispatchedByChain: boolean, hasUI: boolean): NotInitializedAction {

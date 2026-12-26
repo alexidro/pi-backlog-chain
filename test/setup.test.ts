@@ -23,7 +23,10 @@ import {
   configDraft,
   configFromDraft,
   BACK_TO_CONFIRMATION,
+  MAX_CHOICE_HELP_LINES,
   MAX_COMPACT_SETTINGS,
+  MAX_HELP_LINE_LENGTH,
+  SELECT_ROWS_BUDGET,
   SHOW_FULL_SETTINGS,
   compactSettingsLines,
   configConfirmation,
@@ -32,6 +35,7 @@ import {
   setupConfirmation,
   existingSpecIds,
   foreignBacklogMessage,
+  foreignBacklogTitle,
   gitignoreQuestion,
   globalConfigFromDraft,
   globalDraft,
@@ -41,10 +45,12 @@ import {
   markDoneSummary,
   markExistingDone,
   notInitializedAction,
+  notInitializedTitle,
   promptFor,
   readSpecsFolder,
   serializeConfig,
   setupDoneReport,
+  setupIntroTitle,
   setupSummary,
   specCount,
   specFilesWithInvalidName,
@@ -140,15 +146,39 @@ describe("promptFor", () => {
 
     expect(promptFor(CONFIG_QUESTIONNAIRE, state, context)).toEqual({
       kind: "input",
-      title: "Paths and tests · backlog\nGenerated backlog view (a project-relative file)\nDefault: backlog.md (press Enter to keep it)",
+      title: [
+        "Paths and tests · backlog",
+        "Generated backlog view (a project-relative file)",
+        ...CONFIG_QUESTIONS[0]!.help,
+        "Default: backlog.md",
+        "Type a new value, or press Enter to keep it.",
+      ].join("\n"),
     });
+  });
+
+  it("shows the help of the question between the heading and the value", () => {
+    const lines = promptFor(CONFIG_QUESTIONNAIRE, stateAt("testCommand"), context)?.title.split("\n") ?? [];
+
+    expect(lines.slice(0, 2)).toEqual(["Paths and tests · testCommand", "Command that verifies an item"]);
+    expect(lines.slice(2, 4).join(" ")).toContain("The command the chain runs after each item to check it works");
+    expect(lines.slice(-2)).toEqual(["Default: npm test", "Type a new value, or press Enter to keep it."]);
+  });
+
+  it("tells what to do in a choice question, naming the value in place", () => {
+    const title = promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor"), context)?.title ?? "";
+
+    expect(title).toContain("\nPick one. The first option is the default value.");
+    const current = { ...context, valueLabel: "current" as const };
+    expect(promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor", undefined, current), current)?.title).toContain(
+      "Pick one. The first option is the current value.",
+    );
   });
 
   it("labels the value in place as current in /backlog-chain-config", () => {
     const current = { ...context, valueLabel: "current" as const };
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("pointBudget", configDraft({ ...DEFAULT_CONFIG, pointBudget: 9 }), current), current);
 
-    expect(prompt?.title).toContain("Current: 9 (press Enter to keep it)");
+    expect(prompt?.title).toContain("\nCurrent: 9\nType a new value, or press Enter to keep it.");
   });
 
   it("offers fixed choices with the value in place first", () => {
@@ -503,6 +533,7 @@ describe("confirmations", () => {
 
     expect(title.split("\n")).toEqual([
       "Write the backlog-chain setup?",
+      '"Write the setup" creates these files now; nothing has been written yet.',
       "Settings: all at their defaults",
       "Writes .pi/chain.json, the guide and template in docs/specs, backlog.md",
     ]);
@@ -559,7 +590,12 @@ describe("confirmations", () => {
 
     expect(choices(confirmation)).toEqual(["Save the settings", SHOW_FULL_SETTINGS, "Cancel"]);
     expect(confirmation.title).toBe(
-      "Save these settings to .pi/chain.json?\nSettings that differ from the defaults:\n  maxCostPerChain: 5",
+      [
+        "Save these settings to .pi/chain.json?",
+        '"Save the settings" rewrites .pi/chain.json only; specs and state are not touched.',
+        "Settings that differ from the defaults:",
+        "  maxCostPerChain: 5",
+      ].join("\n"),
     );
   });
 
@@ -624,6 +660,7 @@ describe("specs folder texts", () => {
         "- 1 with backlog-chain metadata;",
         "- 2 without metadata: they would all be treated as ready work items, including work already done;",
         "- 0 invalid.",
+        "Every .md file in this folder would be read as a work item. What should the setup do?",
       ].join("\n"),
     );
   });
@@ -636,7 +673,10 @@ describe("specs folder texts", () => {
 
   it("warns that specs elsewhere are neither used nor converted", () => {
     expect(specsElsewhereNotice("docs/specs")).toBe(
-      "Only the files in docs/specs are read as work items. Existing specs elsewhere in the project are neither used nor converted.",
+      [
+        "Only the files in docs/specs are read as work items. Existing specs elsewhere in the project are neither used nor converted.",
+        "Continue goes on with the setup (nothing is written yet); Cancel stops it.",
+      ].join("\n"),
     );
   });
 });
@@ -800,16 +840,15 @@ describe("gitignoreQuestion", () => {
     const question = gitignoreQuestion(".pi", "clean");
 
     expect(question.choices).toEqual([
-      { choice: "leave", label: "Leave .gitignore as it is" },
-      { choice: "add", label: "Add the line" },
-      { choice: "add_and_commit", label: "Add the line and commit it" },
+      { choice: "leave", label: "Leave .gitignore as it is (you can add the line later by hand)" },
+      { choice: "add", label: "Add the line (you commit .gitignore yourself)" },
+      { choice: "add_and_commit", label: "Add the line and commit it (a commit with .gitignore alone)" },
     ]);
-    expect(question.title).toBe(
-      [
-        ".pi/chain/ holds local files (state, logs, drafts and lock). Add it to .gitignore?",
-        "A changed .gitignore must be committed before the chain starts.",
-      ].join("\n"),
+    expect(question.title.split("\n")[0]).toBe(
+      ".pi/chain/ holds local files (state, logs, drafts and lock). Add it to .gitignore?",
     );
+    expect(question.title).toContain("a line in .gitignore makes git skip them");
+    expect(question.title).toContain("A changed .gitignore must be committed before the chain starts");
   });
 
   it.each([
@@ -1055,5 +1094,128 @@ describe("applySetup", () => {
 
     await expect(applySetup(fs, paths, plan, GLOBAL, NOW)).rejects.toThrow("write failed");
     expect(files.has(CONFIG)).toBe(false);
+  });
+});
+
+describe("the help of the questions", () => {
+  const allQuestions = [...CONFIG_QUESTIONS, ...GLOBAL_QUESTIONNAIRE.questions];
+
+  it.each(allQuestions.map((question) => [question.key, question] as const))("%s has one to three short lines of help", (_key, question) => {
+    expect(question.help.length).toBeGreaterThanOrEqual(1);
+    expect(question.help.length).toBeLessThanOrEqual(3);
+    for (const line of question.help) {
+      expect(line.trim()).not.toBe("");
+      expect(line.length).toBeLessThanOrEqual(MAX_HELP_LINE_LENGTH);
+    }
+  });
+
+  it("keeps the help of the model list to two lines, so its ten options fit 24 rows", () => {
+    const model = CONFIG_QUESTIONS.find((question) => question.key === "review.model");
+
+    expect(model?.help.length).toBeLessThanOrEqual(MAX_CHOICE_HELP_LINES);
+  });
+
+  it("explains the settings with an example of a value", () => {
+    const help = (key: string) => CONFIG_QUESTIONS.find((question) => question.key === key)?.help.join(" ") ?? "";
+
+    expect(help("testCommand")).toContain("npm test");
+    expect(help("pointBudget")).toContain("two M items, or six S items");
+    expect(help("executor")).toMatch(/direct.*pi-subagents.*auto/);
+  });
+
+  it("shows the help of every question in its prompt, before the value", () => {
+    for (const question of allQuestions) {
+      const questionnaire = question.key.startsWith("quotaWeeklyReset") ? GLOBAL_QUESTIONNAIRE : CONFIG_QUESTIONNAIRE;
+      const position = questionnaire.questions.indexOf(question);
+      const draft = questionnaire === GLOBAL_QUESTIONNAIRE ? { quotaWeeklyReset: { day: "monday", time: "09:00", timezone: "UTC" } } : configDraft(DEFAULT_CONFIG);
+      const prompt = promptFor(questionnaire, { draft, position }, context);
+      const lines = prompt?.title.split("\n") ?? [];
+
+      expect(lines.slice(2, 2 + question.help.length), question.key).toEqual(question.help);
+    }
+  });
+
+  it("keeps every prompt within a line budget", () => {
+    for (const question of allQuestions) {
+      const questionnaire = question.key.startsWith("quotaWeeklyReset") ? GLOBAL_QUESTIONNAIRE : CONFIG_QUESTIONNAIRE;
+      const position = questionnaire.questions.indexOf(question);
+      const draft = questionnaire === GLOBAL_QUESTIONNAIRE ? { quotaWeeklyReset: { day: "monday", time: "09:00", timezone: "UTC" } } : configDraft(DEFAULT_CONFIG);
+      const prompt = promptFor(questionnaire, { draft, position }, context);
+      const lines = prompt?.title.split("\n") ?? [];
+
+      if (prompt?.kind === "select") expect(lines.length + prompt.options.length, question.key).toBeLessThanOrEqual(SELECT_ROWS_BUDGET);
+      else expect(lines.length, question.key).toBeLessThanOrEqual(9);
+    }
+  });
+
+  describe("with a long list of models", () => {
+    const withModels = (count: number): QuestionContext => ({
+      ...context,
+      models: Array.from({ length: count }, (_, index) => `provider/model-${index}`),
+    });
+    const modelPrompt = (count: number) => {
+      const ctx = withModels(count);
+      return promptFor(CONFIG_QUESTIONNAIRE, stateAt("review.model", configDraft(DEFAULT_CONFIG), ctx), ctx);
+    };
+    const model = CONFIG_QUESTIONS.find((question) => question.key === "review.model");
+
+    it("keeps the whole help and the instruction when the options leave room", () => {
+      const lines = modelPrompt(4)?.title.split("\n");
+
+      expect(lines?.slice(2, 2 + (model?.help.length ?? 0))).toEqual(model?.help);
+      expect(lines?.at(-1)).toBe("Pick one. The first option is the default value.");
+    });
+
+    it("drops the help, then the instruction, as the options fill the screen", () => {
+      // 10 options (9 models): room for the heading, the question and the instruction.
+      expect(modelPrompt(9)?.title.split("\n")).toEqual([
+        "Final review · review.model",
+        "Model of the final reviewer",
+        "Pick one. The first option is the default value.",
+      ]);
+      // 11 options and a position line: the heading and the question alone.
+      expect(modelPrompt(10)?.title.split("\n")).toEqual(["Final review · review.model", "Model of the final reviewer"]);
+      expect(modelPrompt(40)?.title.split("\n")).toHaveLength(2);
+    });
+  });
+});
+
+describe("the first dialogs of the setup", () => {
+  const lines = (text: string) => text.split("\n");
+
+  it("explains what the setup creates and what each of the three choices does", () => {
+    const title = setupIntroTitle(".pi");
+
+    expect(lines(title)[0]).toBe("Set up backlog-chain in this project");
+    expect(title).toContain(".pi/chain.json (the settings)");
+    expect(title).toContain("a specs folder with a\nguide and a template");
+    expect(title).toContain("backlog.md (the list of items)");
+    expect(title).toContain("- Use defaults: nothing more is asked (change it later: /backlog-chain-config)");
+    expect(title).toContain(`- Configure step by step: up to ${CONFIG_QUESTIONS.length} questions, each one explained`);
+    expect(title).toContain("- Cancel: nothing is written");
+  });
+
+  it.each([
+    ["the setup intro", setupIntroTitle(".pi")],
+    ["the offer to run the setup", notInitializedTitle(".pi")],
+    ["the .gitignore question", gitignoreQuestion(".pi", "clean").title],
+  ])("breaks the lines of %s so none wraps in 80 columns", (_name, title) => {
+    for (const line of lines(title).slice(1)) expect(line.length).toBeLessThanOrEqual(MAX_HELP_LINE_LENGTH);
+  });
+
+  it("explains the offer to run the setup", () => {
+    const title = notInitializedTitle(".pi");
+
+    expect(lines(title)[0]).toBe("This project is not initialized for backlog-chain.");
+    expect(title).toContain("It has no .pi/chain.json yet");
+    expect(title).toContain("Run setup now");
+    expect(title).toContain("Cancel: nothing is written and the command does not run.");
+  });
+
+  it("tells what to do about a backlog file the chain did not generate", () => {
+    const title = foreignBacklogTitle("notes.md");
+
+    expect(lines(title)[0]).toBe("notes.md already exists and was not generated by backlog-chain: the setup does not overwrite it.");
+    expect(title).toContain("the existing file is never touched");
   });
 });
