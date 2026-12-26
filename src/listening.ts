@@ -102,7 +102,7 @@ export interface WakeSchedulerOptions {
   readonly debounceMs: number;
   /** Period of the fallback poll, in milliseconds. */
   readonly pollMs: number;
-  readonly onWake: (cause: "change" | "poll") => void;
+  readonly onWake: (cause: "change" | "poll" | "retry") => void;
 }
 
 export interface WakeScheduler {
@@ -110,24 +110,38 @@ export interface WakeScheduler {
   start(): void;
   /** Reports a change seen by the watcher; relevant ones wake after the debounce. Ignored when not started. */
   notifyChange(filename: string | null): void;
-  /** Clears the debounce and the poll. Safe to call more than once; no wake happens afterwards. */
+  /**
+   * Sets the one `retry` wake-up `delayMs` from now (the earliest retry time of a failed item), replacing an earlier
+   * one; undefined clears it. Ignored when not started.
+   */
+  wakeAfter(delayMs: number | undefined): void;
+  /** Clears the debounce, the poll and the retry wake-up. Safe to call more than once; no wake happens afterwards. */
   stop(): void;
 }
 
 /**
  * Wake-ups of the listening chain: one `change` wake-up `debounceMs` after the last relevant change (a file still
- * being written keeps pushing it back), and a `poll` wake-up every `pollMs` that recovers changes the watcher missed.
+ * being written keeps pushing it back), a `poll` wake-up every `pollMs` that recovers changes the watcher missed, and
+ * one `retry` wake-up when a failed item's retry time comes (`wakeAfter`).
  */
 export function createWakeScheduler(options: WakeSchedulerOptions, timers: Timers): WakeScheduler {
   let active = false;
   let debounce: unknown;
   let poll: unknown;
   let debouncing = false;
+  let retry: unknown;
+  let retrying = false;
 
   const clearDebounce = () => {
     if (!debouncing) return;
     timers.clearTimeout(debounce);
     debouncing = false;
+  };
+
+  const clearRetry = () => {
+    if (!retrying) return;
+    timers.clearTimeout(retry);
+    retrying = false;
   };
 
   return {
@@ -145,10 +159,21 @@ export function createWakeScheduler(options: WakeSchedulerOptions, timers: Timer
         options.onWake("change");
       }, options.debounceMs);
     },
+    wakeAfter(delayMs) {
+      if (!active) return;
+      clearRetry();
+      if (delayMs === undefined) return;
+      retrying = true;
+      retry = timers.setTimeout(() => {
+        retrying = false;
+        options.onWake("retry");
+      }, delayMs);
+    },
     stop() {
       if (!active) return;
       active = false;
       clearDebounce();
+      clearRetry();
       timers.clearInterval(poll);
     },
   };

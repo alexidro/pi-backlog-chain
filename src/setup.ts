@@ -203,8 +203,8 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     topic: BATCHES,
     text: "Hours after which the chain pauses",
     help: [
-      "For example 10. When the chain has been working this long it pauses: nothing",
-      "is lost and you can start it again. Not enforced yet.",
+      "For example 10. This many hours after you start the chain it pauses before",
+      "its next batch: nothing is lost and you can start it again.",
     ],
     kind: "number",
   },
@@ -213,8 +213,8 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     topic: BATCHES,
     text: "Cost in USD after which the chain pauses (none for no cap)",
     help: [
-      "For example 50. When the runs have cost this much the chain pauses: nothing is",
-      "lost. Type none for no limit. Not enforced yet.",
+      "For example 50. When the runs have cost this much the chain pauses before its",
+      "next batch: nothing is lost. Type none for no limit.",
     ],
     kind: "optional_number",
     unsetLabel: "none",
@@ -339,7 +339,7 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     text: "Minutes without progress after which a session is hung",
     help: [
       "A session with no progress for this many minutes is considered hung and",
-      "treated like a crash. For example 30. Not enforced yet.",
+      "treated like a crash. For example 30.",
     ],
     kind: "number",
   },
@@ -349,7 +349,7 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     text: "Attempts before an item fails",
     help: [
       "How many times the chain tries an item before marking it failed, for",
-      "example 3. A failed item holds back the items that depend on it. Not used yet.",
+      "example 3. A failed item holds back the items that depend on it.",
     ],
     kind: "number",
   },
@@ -359,7 +359,7 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     text: "Minutes to wait before each retry, comma-separated (the last one repeats)",
     help: [
       "For example 1, 5, 15: wait 1 minute before the second try, 5 before the third,",
-      "15 before every later one (the last number repeats). Not used yet.",
+      "15 before every later one (the last number repeats).",
     ],
     kind: "number_list",
   },
@@ -369,7 +369,7 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     text: "Minutes between retries when a quota block gives no reset time",
     help: [
       "When your AI account runs out of quota and the error gives no reset time,",
-      "the chain tries again every this many minutes. For example 30. Not used yet.",
+      "the chain tries again every this many minutes. For example 30.",
     ],
     kind: "number",
   },
@@ -409,7 +409,7 @@ export const GLOBAL_QUESTIONNAIRE: Questionnaire = {
       text: "Day of the week your account's quota resets",
     help: [
       "Your AI usage limit resets once a week. With the day and time, the chain knows",
-      "when to resume after a quota block. Skip it if unsure. Not used yet.",
+      "when to resume after a weekly quota block. Skip it if unsure.",
     ],
       kind: "choice",
       unsetLabel: SKIP_RESET,
@@ -1049,7 +1049,7 @@ export async function applySetup(
   if (plan.globalConfig) await writeAtomic(fs, globalFile, serializeGlobalConfig(plan.globalConfig));
 
   const specs = await loadSpecs(fs, specsDir);
-  await regenerateBacklog(fs, paths, { config: plan.config, ...specs, state: nextState });
+  await regenerateBacklog(fs, paths, { config: plan.config, ...specs, state: nextState }, now);
 
   if (plan.gitignore !== "leave") {
     const gitignorePath = join(paths.root, ".gitignore");

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { Item } from "../src/item.ts";
 import { selectBatch } from "../src/selection.ts";
-import { EMPTY_STATE } from "../src/state.ts";
+import { EMPTY_STATE, setItemState } from "../src/state.ts";
 import { computeStatuses } from "../src/status.ts";
 import { item, stateWith } from "./helpers.ts";
 
+const NOW = "2026-12-11T20:00:00.000Z";
+
 const select = (items: Item[], budget = 6, state = EMPTY_STATE) =>
-  selectBatch(items, computeStatuses(items, [], state), budget).map((selected) => selected.id);
+  selectBatch(items, computeStatuses(items, [], state, NOW), budget).map((selected) => selected.id);
 
 describe("selectBatch", () => {
   it("returns nothing when no item is ready", () => {
@@ -56,5 +58,13 @@ describe("selectBatch", () => {
     const items = [item("A"), item("B", { size: "S", priority: 1, deps: ["A"] }), item("C", { size: "S", deps: ["X"] }), item("X")];
     const state = stateWith({ X: "failed" });
     expect(select(items, 6, state)).toEqual(["A"]);
+  });
+
+  it("takes a failed item again once its retry time has come, and not before", () => {
+    const retrying = (retryAt: string) =>
+      setItemState(EMPTY_STATE, "A", { status: "failed", reason: "tests failed", attempts: 1, updatedAt: NOW, retryAt });
+
+    expect(select([item("A"), item("B", { priority: 4 })], 6, retrying(NOW))).toEqual(["A", "B"]);
+    expect(select([item("A"), item("B", { priority: 4 })], 6, retrying("2026-12-11T20:01:00.000Z"))).toEqual(["B"]);
   });
 });

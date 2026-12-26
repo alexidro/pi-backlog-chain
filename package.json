@@ -23,6 +23,7 @@
     "agents"
   ],
   "files": [
+    "bin",
     "extensions",
     "src",
     "templates",

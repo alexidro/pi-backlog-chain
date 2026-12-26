@@ -3,7 +3,7 @@
 A [Pi](https://pi.dev) extension that works through a backlog of specs with dependencies, autonomously and for hours. It picks the next ready items, runs them in a fresh session, has the result checked by an independent reviewer and commits it. When an item needs the operator, its dependents are parked and the chain keeps going with everything else.
 
 > [!WARNING]
-> **Early development: not usable unattended yet.** `/backlog-chain-start` runs batches of items in fresh sessions with the `direct` executor, verifies each reported item (tests, final review) and commits it, but there are no automatic retries yet: a failed attempt is final. See [Status](#status).
+> **Early development.** The chain runs batches of items in fresh sessions, verifies and commits each one, retries failures and waits out quota blocks, but it is not yet proven on long unattended runs, and reports and logs are still missing. See [Status](#status).
 
 ## How it works
 
@@ -32,7 +32,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 | `/backlog-chain-analysis`: analysis sessions, analyst tools and restrictions | Done |
 | Listening mode and lock | Done |
 | Control commands (stop, freeze, thaw, note) | Done |
-| Retries, quota handling, watchdog, tmux launcher | Planned |
+| Retries, quota handling, watchdog, chain caps, optional launcher | Done |
 | JSONL logs, `/backlog-chain-log`, `/backlog-chain-digest` | Planned |
 
 ## Requirements
@@ -40,6 +40,7 @@ A [Pi](https://pi.dev) extension that works through a backlog of specs with depe
 - [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent`)
 - Node.js 22.19 or later
 - Optional: [pi-subagents](https://github.com/nicobailon/pi-subagents), used as the execution backend when available
+- Optional, for the [launcher](#unattended-runs-the-launcher): a POSIX shell (Linux, macOS, WSL); tmux if you want to detach from it
 
 ## Installation
 
@@ -112,7 +113,7 @@ The confirmation of the setup ("Write the setup") and of `/backlog-chain-config`
 3. It opens a fresh, marked session and sends a kickoff prompt with the item specs, the instructions for the item mode and the closing rules.
 4. The session implements the items and reports each one with the `chain_report` tool: `item`, `status` (`done`, `built_awaiting_check`, `blocked_decision` or `failed`), `summary`, `decisions`, `manual_checks`, `open_questions` and `files`, all mandatory. A report is rejected for an item outside the batch or already reported. A `done` report becomes `built_awaiting_check` when the spec has `manual_check: true` or the report lists manual checks.
 5. A report of `done` (or `built_awaiting_check`) is verified before it is recorded, see [Verification and commits](#verification-and-commits).
-6. When the run ends, every item without a valid report counts as a failed attempt and becomes `failed`, and the session dispatches `/backlog-chain-next` for the next batch.
+6. When the run ends, every item without a valid report counts as a failed attempt, and the session dispatches `/backlog-chain-next` for the next batch.
 
 With no ready item the chain does not stop: it goes to [listening mode](#listening-mode). Before selecting a batch, `/backlog-chain-start` closes the items still `in_progress` as failed attempts.
 
@@ -121,7 +122,41 @@ With no ready item the chain does not stop: it goes to [listening mode](#listeni
 - **After a crash:** if Pi stops while items are `in_progress`, the next time `pi` starts in the project it warns that the chain was interrupted and pre-fills the editor with `/backlog-chain-start`; press Enter to resume. The chain never restarts by itself. Those items are closed as failed attempts ("interrupted: the chain stopped before the item was reported").
 - **Reopened chain sessions:** a chain session reopened with `pi -c`, `/resume` or `/fork` keeps the title, the grey status and `chain_report`, but writing to the agent there does not continue the chain; run `/backlog-chain-start` to resume. Its leftover items are closed as interrupted.
 - **Executor:** `direct` makes the chain session implement the items itself. `pi-subagents` (optional, never bundled) makes it an orchestrator that runs an analyst, a worker and a reviewer as children, using the agents named in `agents`; for `direct` mode items only a worker runs. Before each batch the chain sends a `ping` over pi-subagents' event bus (`subagents:rpc:v1:request`, one-second timeout), with the registered tools as a fallback signal. `executor: "auto"` uses `pi-subagents` when detected and `direct` otherwise; a forced `"pi-subagents"` that is not detected stops the chain with an error. The kickoff tells the orchestrator to call `subagents_enable` first when `subagent` is not active, to run children in the foreground with a fresh context and to put the chain rules in each child's task text.
-- **Not yet:** retries are not implemented: a failed attempt is final, and the operator resets it by removing the item from `state.json`.
+- **Failed attempts are retried**, and quota blocks, hangs and long runs are handled: see [Resilience](#resilience).
+
+### Resilience
+
+**Retries.** An attempt that fails (tests or review rejected, an item reported `failed`, a run that ends without a report, a crash, a hang, a model error) is tried again. The chain waits `retry.backoffMinutes` before each retry (the last value repeats) and wakes up by itself when nothing else is ready. `backlog.md` shows the item as "retry pending" with the time and the cause, and its dependents wait. After `retry.maxAttempts` attempts the item is `failed` for good and its dependents are parked; to try it again, remove it from `.pi/chain/state.json`. A retry gets the reason, the reviewer's findings and the failed branch of the earlier attempt.
+
+**Quota and rate limits.** When a run stops on a quota or rate limit error (after Pi's own retries), the chain freezes itself: the items stay `in_progress` and no attempt is counted. It then makes a very small test call, and only when that succeeds it thaws the session. The time of the call is:
+
+1. the reset time stated in the error, when there is one;
+2. otherwise, for an error that speaks of a weekly limit, `quotaWeeklyReset` from the global settings;
+3. otherwise every `retry.quotaPollMinutes`.
+
+If the block comes back after three thaws without any report, the items are closed as failed attempts. `/backlog-chain-thaw` also works by hand at any time. The wait needs Pi to stay open (or the launcher); errors are recognized from their text and HTTP status, so an unusual one may be treated as an ordinary failure.
+
+**Errors that need you** (credentials, billing): the chain stops at once and says why. The items stay `in_progress`, with the cause in `backlog.md`, and no attempt is counted. Fix the account, then run `/backlog-chain-start`, or write to the agent in the same session.
+
+**Watchdog.** A run with no progress (no model output and no tool output) for `watchdogMinutes` is stopped and counts as a failed attempt. This includes a command that prints nothing and never ends, so raise the value if your agent runs long silent commands. The chain's own tests and review, and subagent calls, are not counted as silence. A computer that sleeps during a run can trigger it. While a run is going the extension writes `.pi/chain/heartbeat`.
+
+**Caps.** `maxHoursPerChain` (hours since you started the chain, including idle and waiting time) and `maxCostPerChain` (USD) are checked before each new batch: when one is reached the chain pauses, so the batch in progress can go beyond it. `/backlog-chain-start` typed by you starts counting again; the chain's own steps and a relaunch by the launcher do not. The record is `.pi/chain/run.json`. The cost is an estimate from below: it covers chain sessions, the final reviewer, pi-subagents children when reported, and test calls, and it misses the cost of a run that crashed.
+
+### Unattended runs: the launcher
+
+If the Pi process itself dies, nothing inside it can restart it. The package ships an optional launcher for that; the chain works the same without it.
+
+```bash
+/path/to/pi-backlog-chain/bin/backlog-chain-launch [--no-tmux] [project-folder]
+```
+
+The script is in the installed package: for a user-wide install from GitHub, `~/.pi/agent/git/github.com/alexidro/pi-backlog-chain/bin/backlog-chain-launch` (with `-l`, the same path under the project's `.pi/git/`). The project must be set up and trusted, with the extension installed.
+
+- It runs `pi "/backlog-chain-start"` and **relaunches Pi every time it exits**, also after `/quit`, with `/backlog-chain-start --relaunch`: the chain resumes, a stop requested with `/backlog-chain-stop` and the caps are kept, and a quota wait goes on.
+- **To stop it**, quit Pi and press Ctrl+C during the announced wait before the relaunch. The wait grows when Pi keeps exiting quickly, and after five quick exits in a row the launcher gives up.
+- **With tmux** installed, the loop runs in a tmux session named after the project: close the terminal or drop the SSH connection and it goes on. The launcher prints the name; `tmux attach -t <name>` brings it back, and running the launcher again attaches instead of starting a second loop.
+- **Without tmux** (or with `--no-tmux`) the loop runs in the current terminal and ends with it.
+- It also kills a Pi that is completely stuck: one whose heartbeat shows no progress for `watchdogMinutes` plus five minutes during a run. An idle, listening, paused or frozen chain is never killed.
 
 ### Stop, freeze and notes
 
@@ -165,7 +200,7 @@ The extension never trusts the session's word. Inside `chain_report`, for every 
 
 1. It stages the item's changes (everything except the chain's own files, see below). With nothing to commit the attempt fails ("no changes to commit").
 2. It runs `testCommand` with `sh -c` and records the output under `.pi/chain/verification/`. If the tests fail, the attempt fails and the review is skipped.
-3. Unless the review is off, it starts a separate, read-only Pi process: `pi -p --no-session --tools read,grep,find,ls`, plus `--model` and `--thinking` from `review` when set. It receives only the item spec, your notes on the item (`/backlog-chain-note`), the diff and the test output, never the session's conversation. The reviewer must end its answer with `VERDICT: approved` or `VERDICT: changes` and a `FINDINGS:` list; anything it cannot parse, a non-zero exit or a timeout counts as a rejection. The `pi` binary is the one on `PATH`.
+3. Unless the review is off, it starts a separate, read-only Pi process: `pi --mode json --no-session --tools read,grep,find,ls`, plus `--model` and `--thinking` from `review` when set. It receives only the item spec, your notes on the item (`/backlog-chain-note`), the diff and the test output, never the session's conversation. Its answer and its cost are read from the JSON events. The reviewer must end its answer with `VERDICT: approved` or `VERDICT: changes` and a `FINDINGS:` list; anything it cannot parse, a non-zero exit or a timeout counts as a rejection. The `pi` binary is the one on `PATH`.
 4. If tests and verdict pass, it commits the item as `<ID>: <first line of the summary>` and records the commit in `state.json`. Git hooks are not bypassed: a failing commit counts as a failed attempt.
 5. Otherwise the attempt is recorded as `failed` with the reason and the reviewer's findings, the uncommitted changes are saved on the branch `chain/failed/<ID>-<attempt>` (without moving `HEAD`) and the working tree is restored to the last commit. The agent is told to move on to the next item. The findings and the branch are attached to the kickoff of a later attempt of the item.
 
@@ -221,7 +256,7 @@ The paths (`backlog`, `specsDir`, `analystStagingDir`, `logsDir`) are relative t
 | `testCommand` | `npm test` | Command the extension runs to verify an item |
 | `logsDir` | `.pi/chain/logs` | JSONL logs, one file per chain launch |
 | `pointBudget` | `6` | Maximum points per session, with S = 1, M = 3, L = 8 |
-| `maxHoursPerChain` | `10` | The chain pauses after this many hours |
+| `maxHoursPerChain` | `10` | The chain pauses this many hours after you start it |
 | `maxCostPerChain` | none | The chain pauses after this cost in USD |
 | `executor` | `auto` | `auto`, `pi-subagents` or `direct` |
 | `agents.analyst`, `agents.worker`, `agents.reviewer` | `scout`, `worker`, `reviewer` | Agent used for each role by the `pi-subagents` executor |
@@ -243,7 +278,7 @@ Account-wide settings live in `~/.pi/agent/chain.json`, asked by the setup when 
 }
 ```
 
-`day` is a weekday name in English, `time` is `HH:MM` and `timezone` an IANA name; all three are required together. An empty `{}` means no weekly reset. The value is stored now and used once quota handling is built.
+`day` is a weekday name in English, `time` is `HH:MM` and `timezone` an IANA name; all three are required together. An empty `{}` means no weekly reset. The value is used to wait out a weekly quota block (see [Resilience](#resilience)).
 
 ## Security
 
@@ -253,7 +288,9 @@ The chain runs unattended. Before using it on a project, keep in mind:
 - `testCommand` from `.pi/chain.json` is run as a shell command. Treat that file like any other script in the repository, and review it in projects you did not write.
 - The chain edits files and creates git commits in the working directory. When an attempt fails it restores the working tree to the last commit (`git restore` and `git clean -fd`, after saving the changes on a `chain/failed/*` branch). Run it on a branch or in a dedicated worktree, and keep your own uncommitted work out of the tree: the chain refuses to start with changes outside its own files.
 - The final reviewer is a separate `pi` process with read-only tools, but it still reads the project, including its context files.
-- Use `maxHoursPerChain` and `maxCostPerChain` to limit how long and how much a chain can run.
+- Use `maxHoursPerChain` and `maxCostPerChain` to limit how long and how much a chain can run. They are checked between batches, and the cost is an estimate from below: set a spending limit on your account too.
+- The launcher keeps restarting an agent that can edit files and run commands, with your permissions, until you stop it. Anyone who can attach to its tmux session (your user, also over SSH) controls that agent.
+- A quota wait makes small paid test calls by itself.
 
 ## Development
 

@@ -1,8 +1,12 @@
 import type { Item } from "./item.ts";
-import type { ChainState, StoredStatus } from "./state.ts";
+import { displayTime } from "./retry.ts";
+import type { ChainState, ItemState, StoredStatus } from "./state.ts";
 
-/** Computed states, on top of the stored ones. */
-export type Status = StoredStatus | "ready" | "waiting" | "parked_dependency" | "invalid";
+/**
+ * Computed states, on top of the stored ones. `retry_wait` is a failed item whose retry time has not come yet: its
+ * dependents wait instead of being parked.
+ */
+export type Status = StoredStatus | "ready" | "waiting" | "retry_wait" | "parked_dependency" | "invalid";
 
 export interface ItemStatus {
   readonly status: Status;
@@ -52,15 +56,21 @@ function findCycleMembers(items: ReadonlyMap<string, Item>): Map<string, string>
   return members;
 }
 
+const failedAttemptText = (entry: ItemState) =>
+  `attempt ${entry.attempts} failed${entry.reason ? `: ${entry.reason}` : ""}`;
+
 /**
- * Computes the status of every item from specs and stored state.
- * Stored states win; otherwise an item is `invalid`, `parked_dependency` (some ancestor needs the operator),
- * `ready` (all dependencies done) or `waiting` (dependencies still open).
+ * Computes the status of every item from specs and stored state, at `now` (ISO 8601).
+ * Stored states win, except a failed item with a retry time (see `ItemState.retryAt`): before that time it is
+ * `retry_wait`, after it it is computed like an item without a stored state. Otherwise an item is `invalid`,
+ * `parked_dependency` (some ancestor needs the operator), `ready` (all dependencies done) or `waiting` (dependencies
+ * still open).
  */
 export function computeStatuses(
   items: readonly Item[],
   invalid: readonly InvalidItem[],
   state: ChainState,
+  now: string,
 ): Map<string, ItemStatus> {
   const byId = new Map(items.map((item) => [item.id, item]));
   const invalidById = new Map(invalid.map((entry) => [entry.id, entry]));
@@ -77,8 +87,16 @@ export function computeStatuses(
 
   const compute = (id: string): ItemStatus => {
     const stored = state.items[id];
-    if (stored) return { status: stored.status, reason: stored.reason, blockedBy: [] };
+    const retryAt = stored?.status === "failed" ? stored.retryAt : undefined;
+    if (stored && retryAt === undefined) return { status: stored.status, reason: stored.reason, blockedBy: [] };
+    if (stored && retryAt !== undefined && Date.parse(retryAt) > Date.parse(now)) {
+      return { status: "retry_wait", reason: `retry after ${displayTime(retryAt)} (${failedAttemptText(stored)})`, blockedBy: [] };
+    }
+    const computed = computeFromSpecs(id);
+    return stored && computed.status === "ready" ? { ...computed, reason: `retry (${failedAttemptText(stored)})` } : computed;
+  };
 
+  const computeFromSpecs = (id: string): ItemStatus => {
     const parseErrors = invalidById.get(id);
     if (parseErrors) return { status: "invalid", reason: parseErrors.errors.join("; "), blockedBy: [] };
 

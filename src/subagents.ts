@@ -3,7 +3,7 @@ import type { Timers } from "./listening.ts";
 import type { FileSystem } from "./files.ts";
 import { splitFrontmatter } from "./item.ts";
 
-/** The event-bus RPC of pi-subagents, version 1. The chain only sends `ping`; it never imports pi-subagents. */
+/** The event-bus RPC of pi-subagents, version 1. The chain sends `ping` and `cost`; it never imports pi-subagents. */
 export const SUBAGENTS_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 export const subagentsRpcReplyEvent = (requestId: string) => `subagents:rpc:v1:reply:${requestId}`;
 const RPC_VERSION = 1;
@@ -13,6 +13,9 @@ export const PING_TIMEOUT_MS = 1000;
 
 /** Tools that pi-subagents registers, active or not: `subagent`, and `subagents_enable` (the loader of `subagent`). */
 export const SUBAGENT_TOOL_NAMES: readonly string[] = ["subagent", "subagents_enable"];
+
+/** pi-subagents tools that wait for children, which may work for a long time without reporting anything. */
+export const SUBAGENT_WAITING_TOOLS: readonly string[] = ["subagent", "subagent_workflow", "subagent_wait"];
 
 /** The part of Pi's `pi.events` that the ping uses. `on` returns the function that removes the listener. */
 export interface EventBus {
@@ -30,37 +33,58 @@ export interface PingEnvironment {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A successful `ping` reply of protocol version 1 for this request. */
-function isPingReply(reply: unknown, requestId: string): boolean {
-  return isRecord(reply) && reply.success === true && reply.version === RPC_VERSION && reply.requestId === requestId;
+/** The `data` of a successful reply of protocol version 1 for this request; undefined for any other reply. */
+function replyData(reply: unknown, requestId: string): { readonly data: unknown } | undefined {
+  const ok = isRecord(reply) && reply.success === true && reply.version === RPC_VERSION && reply.requestId === requestId;
+  return ok ? { data: reply.data } : undefined;
 }
 
 /**
- * Sends a `ping` to pi-subagents and resolves true when a successful reply arrives within `timeoutMs`. The listener
- * is added before the request is emitted, and removed when the reply arrives or the time is up. An error reply, a
- * reply of another version or no reply all resolve false: the ping never rejects.
+ * Sends one request to pi-subagents and resolves with the `data` of a successful reply within `timeoutMs`. The
+ * listener is added before the request is emitted, and removed when the reply arrives or the time is up. An error
+ * reply, a reply of another version or no reply all resolve undefined: the request never rejects.
  */
-export function pingSubagents(env: PingEnvironment, timeoutMs: number = PING_TIMEOUT_MS): Promise<boolean> {
+function requestSubagents(
+  env: PingEnvironment,
+  method: string,
+  timeoutMs: number,
+): Promise<{ readonly data: unknown } | undefined> {
   const requestId = env.newRequestId();
-  return new Promise<boolean>((resolve) => {
+  return new Promise((resolve) => {
     let finished = false;
     let timer: unknown;
     let stopListening: (() => void) | undefined;
-    const finish = (answered: boolean) => {
+    const finish = (reply: { readonly data: unknown } | undefined) => {
       if (finished) return;
       finished = true;
       env.timers.clearTimeout(timer);
       stopListening?.();
-      resolve(answered);
+      resolve(reply);
     };
-    stopListening = env.bus.on(subagentsRpcReplyEvent(requestId), (reply) => finish(isPingReply(reply, requestId)));
-    timer = env.timers.setTimeout(() => finish(false), timeoutMs);
+    stopListening = env.bus.on(subagentsRpcReplyEvent(requestId), (reply) => finish(replyData(reply, requestId)));
+    timer = env.timers.setTimeout(() => finish(undefined), timeoutMs);
     try {
-      env.bus.emit(SUBAGENTS_RPC_REQUEST_EVENT, { version: RPC_VERSION, requestId, method: "ping", params: {} });
+      env.bus.emit(SUBAGENTS_RPC_REQUEST_EVENT, { version: RPC_VERSION, requestId, method, params: {} });
     } catch {
-      finish(false);
+      finish(undefined);
     }
   });
+}
+
+/** Sends a `ping` to pi-subagents and resolves true when a successful reply arrives within `timeoutMs`. */
+export async function pingSubagents(env: PingEnvironment, timeoutMs: number = PING_TIMEOUT_MS): Promise<boolean> {
+  return (await requestSubagents(env, "ping", timeoutMs)) !== undefined;
+}
+
+/**
+ * The session's total cost in USD as pi-subagents counts it (its RPC `cost` method: the parent session plus every
+ * child, including async children the parent never waited for), or undefined when pi-subagents does not answer.
+ */
+export async function subagentsCostTotal(env: PingEnvironment, timeoutMs: number = PING_TIMEOUT_MS): Promise<number | undefined> {
+  const reply = await requestSubagents(env, "cost", timeoutMs);
+  if (!reply || !isRecord(reply.data) || reply.data.version !== RPC_VERSION || !isRecord(reply.data.total)) return undefined;
+  const cost = reply.data.total.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
 }
 
 /** Which signal showed that pi-subagents is there: its RPC replied, or only its tools are registered. */

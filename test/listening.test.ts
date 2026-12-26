@@ -314,4 +314,35 @@ describe("createWakeScheduler", () => {
     advance(5 * SECOND);
     expect(wakes).toEqual(["change"]);
   });
+
+  it("wakes once for a retry at the given delay, and a new delay replaces the old one", () => {
+    const { wake, wakes, advance } = scheduler();
+    wake.start();
+
+    wake.wakeAfter(2 * MINUTE);
+    advance(MINUTE);
+    wake.wakeAfter(3 * MINUTE);
+    advance(3 * MINUTE - 1);
+    expect(wakes).toEqual([]);
+    advance(1);
+    expect(wakes).toEqual(["retry"]);
+    advance(MINUTE);
+    expect(wakes).toEqual(["retry", "poll"]);
+  });
+
+  it("clears the retry wake-up with undefined and on stop, and ignores it before start", () => {
+    const { wake, wakes, advance, pendingCount } = scheduler();
+    wake.wakeAfter(MINUTE);
+    expect(pendingCount()).toBe(0);
+
+    wake.start();
+    wake.wakeAfter(MINUTE);
+    wake.wakeAfter(undefined);
+    advance(2 * MINUTE);
+    expect(wakes).toEqual([]);
+
+    wake.wakeAfter(MINUTE);
+    wake.stop();
+    expect(pendingCount()).toBe(0);
+  });
 });

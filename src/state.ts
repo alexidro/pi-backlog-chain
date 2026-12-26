@@ -1,12 +1,12 @@
 import { isValidId } from "./item.ts";
 
-/** States the extension records. `ready`, `waiting`, `parked_dependency` and `invalid` are computed, never stored. */
+/** States the extension records. `ready`, `waiting`, `retry_wait`, `parked_dependency` and `invalid` are computed, never stored. */
 export const STORED_STATUSES = ["in_progress", "done", "built_awaiting_check", "blocked_decision", "failed"] as const;
 export type StoredStatus = (typeof STORED_STATUSES)[number];
 
 export interface ItemState {
   readonly status: StoredStatus;
-  /** Why the item is awaiting the operator or failed. */
+  /** Why the item is awaiting the operator or failed; on an `in_progress` item, the error that stopped the chain on it. */
   readonly reason?: string;
   readonly attempts: number;
   /** ISO 8601 timestamp of the last change. */
@@ -17,6 +17,11 @@ export interface ItemState {
   readonly failedBranch?: string;
   /** Findings of the final review (or the tests) that rejected the last attempt. */
   readonly findings?: readonly string[];
+  /**
+   * ISO 8601 time after which a `failed` item is tried again (RTY-01). A failed entry without it is final and parks
+   * its dependents; one with it only makes them wait.
+   */
+  readonly retryAt?: string;
 }
 
 export interface ChainState {
@@ -45,6 +50,9 @@ function itemStateErrors(id: string, value: unknown): string[] {
   }
   if (typeof value.updatedAt !== "string" || Number.isNaN(Date.parse(value.updatedAt))) {
     errors.push(`${id}.updatedAt must be an ISO timestamp`);
+  }
+  if (value.retryAt !== undefined && (typeof value.retryAt !== "string" || Number.isNaN(Date.parse(value.retryAt)))) {
+    errors.push(`${id}.retryAt must be an ISO timestamp`);
   }
   for (const key of ["reason", "commit", "failedBranch"] as const) {
     if (value[key] !== undefined && typeof value[key] !== "string") errors.push(`${id}.${key} must be a string`);

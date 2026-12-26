@@ -1,5 +1,6 @@
 import type { FileSystem } from "../src/files.ts";
 import type { GitExec, GitResult } from "../src/git.ts";
+import type { Timers } from "../src/listening.ts";
 import { ITEM_DEFAULTS, type Item } from "../src/item.ts";
 import type { ChainReport } from "../src/report.ts";
 import { EMPTY_STATE, setItemState, type ChainState, type StoredStatus } from "../src/state.ts";
@@ -105,4 +106,45 @@ export function fakeGit(respond: (args: readonly string[]) => Partial<GitResult>
     return { code: 0, stdout: "", stderr: "", ...respond(args) };
   };
   return { git, calls };
+}
+
+/**
+ * A fake clock with timers: `advance` runs the timers that fall due, in time order, and `now` reads the clock in
+ * milliseconds from `startMs`.
+ */
+export function fakeClock(startMs = 0) {
+  let nowMs = startMs;
+  let nextHandle = 1;
+  const pending = new Map<number, { at: number; callback: () => void; every?: number }>();
+
+  const timers: Timers = {
+    setTimeout: (callback, ms) => {
+      const handle = nextHandle++;
+      pending.set(handle, { at: nowMs + ms, callback });
+      return handle;
+    },
+    clearTimeout: (handle) => void pending.delete(handle as number),
+    setInterval: (callback, ms) => {
+      const handle = nextHandle++;
+      pending.set(handle, { at: nowMs + ms, callback, every: ms });
+      return handle;
+    },
+    clearInterval: (handle) => void pending.delete(handle as number),
+  };
+
+  const advance = (ms: number) => {
+    const end = nowMs + ms;
+    for (;;) {
+      const due = [...pending.entries()].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      const [handle, timer] = due;
+      nowMs = timer.at;
+      if (timer.every === undefined) pending.delete(handle);
+      else timer.at += timer.every;
+      timer.callback();
+    }
+    nowMs = end;
+  };
+
+  return { timers, advance, now: () => nowMs, pendingCount: () => pending.size };
 }

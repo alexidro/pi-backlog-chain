@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_GLOBAL_CONFIG,
   isValidTimeZone,
+  readGlobalConfig,
   resolveGlobalConfig,
   serializeGlobalConfig,
 } from "../src/global-config.ts";
+import { memoryFs } from "./helpers.ts";
 
 const reset = { day: "monday", time: "09:00", timezone: "Europe/Rome" };
 
@@ -82,5 +84,23 @@ describe("serializeGlobalConfig", () => {
 
   it("writes an empty object when there is no reset", () => {
     expect(serializeGlobalConfig({})).toBe("{}\n");
+  });
+});
+
+describe("readGlobalConfig", () => {
+  const file = "/home/op/.pi/agent/chain.json";
+
+  it("reads the weekly reset, and the defaults when the file is missing", async () => {
+    const { fs } = memoryFs({ [file]: JSON.stringify({ quotaWeeklyReset: reset }) });
+    expect(await readGlobalConfig(fs, file)).toEqual({ ok: true, config: { quotaWeeklyReset: reset } });
+    expect(await readGlobalConfig(memoryFs().fs, file)).toEqual({ ok: true, config: DEFAULT_GLOBAL_CONFIG });
+  });
+
+  it("reports a file that is not JSON or not valid", async () => {
+    expect(await readGlobalConfig(memoryFs({ [file]: "{" }).fs, file)).toMatchObject({ ok: false });
+    expect(await readGlobalConfig(memoryFs({ [file]: '{"reset": 1}' }).fs, file)).toEqual({
+      ok: false,
+      errors: ["reset is not a known option"],
+    });
   });
 });

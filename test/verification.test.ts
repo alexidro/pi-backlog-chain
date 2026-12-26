@@ -13,7 +13,9 @@ import {
   parseVerdict,
   retryWrite,
   reviewPolicy,
+  parseReviewerEvents,
   reviewerArgs,
+  reviewerBlock,
   reviewerPrompt,
   reviewerVerdict,
   testCommandArgs,
@@ -22,6 +24,7 @@ import {
   unrecordedCommitMessage,
   verifyItem,
   writeCommittedOutcome,
+  type ReviewerRun,
   type TestRun,
   type Verdict,
   type VerificationSteps,
@@ -34,9 +37,10 @@ const approved: Verdict = { approved: true, findings: [] };
 const changes: Verdict = { approved: false, findings: ["missing test for the timeout", "wrong error text"] };
 
 describe("reviewerArgs", () => {
-  it("runs a read-only, sessionless print-mode Pi with the prompt as a file", () => {
+  it("runs a read-only, sessionless JSON-mode Pi with the prompt as a file", () => {
     expect(reviewerArgs({ enabled: true }, "/p/.pi/chain/verification/A-1-review.md")).toEqual([
-      "-p",
+      "--mode",
+      "json",
       "--no-session",
       "--tools",
       "read,grep,find,ls",
@@ -49,7 +53,8 @@ describe("reviewerArgs", () => {
     const args = reviewerArgs({ enabled: true, model: "anthropic/claude-sonnet-4-5", thinking: "high" }, "r.md");
 
     expect(args).toEqual([
-      "-p",
+      "--mode",
+      "json",
       "--no-session",
       "--tools",
       "read,grep,find,ls",
@@ -145,13 +150,60 @@ describe("parseVerdict", () => {
   });
 });
 
+/** One `message_end` event of an assistant message, as `pi --mode json` prints it. */
+const assistantEvent = (text: string, overrides: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text }],
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { total: 0.25 } },
+      stopReason: "stop",
+      ...overrides,
+    },
+  });
+
+const jsonRun = (lines: readonly string[], overrides: Partial<ReviewerRun> = {}): ReviewerRun => ({
+  code: 0,
+  killed: false,
+  stdout: [JSON.stringify({ type: "session", version: 3 }), JSON.stringify({ type: "agent_start" }), ...lines, ""].join("\n"),
+  stderr: "",
+  ...overrides,
+});
+
+describe("parseReviewerEvents", () => {
+  it("takes the text of the last assistant message and the usage of every one", () => {
+    const run = jsonRun([assistantEvent("Reading the diff"), "not json", assistantEvent("VERDICT: approved")]);
+
+    expect(parseReviewerEvents(run.stdout)).toEqual({
+      answer: "VERDICT: approved",
+      usages: [
+        { provider: "anthropic", model: "claude-sonnet-4-5", usage: expect.objectContaining({ cost: { total: 0.25 } }) },
+        { provider: "anthropic", model: "claude-sonnet-4-5", usage: expect.objectContaining({ cost: { total: 0.25 } }) },
+      ],
+    });
+  });
+
+  it("reports the error of a last message that stopped on one", () => {
+    const run = jsonRun([assistantEvent("", { stopReason: "error", errorMessage: "429 rate_limit_error" })]);
+
+    expect(parseReviewerEvents(run.stdout)).toMatchObject({ answer: "", error: "429 rate_limit_error" });
+  });
+
+  it("is empty without assistant messages", () => {
+    expect(parseReviewerEvents("")).toEqual({ answer: "", usages: [] });
+  });
+});
+
 describe("reviewerVerdict", () => {
   it("parses the answer of a successful run", () => {
-    expect(reviewerVerdict({ code: 0, killed: false, stdout: "VERDICT: approved", stderr: "" })).toEqual(approved);
+    expect(reviewerVerdict(jsonRun([assistantEvent("VERDICT: approved")]))).toEqual(approved);
   });
 
   it("rejects a killed or failing reviewer", () => {
-    expect(reviewerVerdict({ code: 143, killed: true, stdout: "VERDICT: approved", stderr: "" })).toEqual({
+    expect(reviewerVerdict(jsonRun([assistantEvent("VERDICT: approved")], { code: 143, killed: true }))).toEqual({
       approved: false,
       findings: ["the final reviewer was stopped before answering (timeout or abort)"],
     });
@@ -159,6 +211,52 @@ describe("reviewerVerdict", () => {
       approved: false,
       findings: ["the final reviewer exited with code 1: No API key"],
     });
+  });
+
+  it("rejects a reviewer whose last response stopped on an error", () => {
+    const run = jsonRun([assistantEvent("", { stopReason: "error", errorMessage: "500 internal error" })], { code: 1 });
+
+    expect(reviewerVerdict(run)).toEqual({
+      approved: false,
+      findings: ["the final reviewer stopped with an error: 500 internal error"],
+    });
+  });
+});
+
+describe("reviewerBlock", () => {
+  const NOW = "2026-05-04T10:00:00.000Z";
+
+  it("is a quota block when the reviewer's response stopped on a rate limit", () => {
+    const run = jsonRun([assistantEvent("", { stopReason: "error", errorMessage: "429 Too Many Requests. Try again in 20 minutes" })], { code: 1 });
+
+    expect(reviewerBlock(run, NOW)).toEqual({
+      cause: "429 Too Many Requests. Try again in 20 minutes",
+      error: { kind: "quota", weekly: false, resetAt: "2026-05-04T10:20:00.000Z" },
+    });
+  });
+
+  it("is unrecoverable when the reviewer could not even start for missing credentials", () => {
+    expect(reviewerBlock({ code: 1, killed: false, stdout: "", stderr: "No API key found for anthropic\n" }, NOW)).toEqual({
+      cause: "No API key found for anthropic",
+      error: { kind: "unrecoverable" },
+    });
+  });
+
+  it("never reads the account error from the events' text, such as a tool result of the reviewed code", () => {
+    const toolResult = JSON.stringify({
+      type: "message_end",
+      message: { role: "toolResult", content: [{ type: "text", text: "if (status === 401) throw new Error('billing quota rate limit credentials')" }] },
+    });
+    const crashed = jsonRun([assistantEvent("Reading the code"), toolResult], { code: 137, stderr: "" });
+
+    expect(reviewerBlock(crashed, NOW)).toBeUndefined();
+    expect(reviewerBlock({ ...crashed, stdout: "429 rate limit reached" }, NOW)).toBeUndefined();
+  });
+
+  it("is undefined for an answer, another error or a killed reviewer", () => {
+    expect(reviewerBlock(jsonRun([assistantEvent("VERDICT: approved")]), NOW)).toBeUndefined();
+    expect(reviewerBlock(jsonRun([assistantEvent("", { stopReason: "error", errorMessage: "socket hang up" })], { code: 1 }), NOW)).toBeUndefined();
+    expect(reviewerBlock({ code: 143, killed: true, stdout: "", stderr: "429" }, NOW)).toBeUndefined();
   });
 });
 

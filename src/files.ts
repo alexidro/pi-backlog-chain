@@ -290,13 +290,13 @@ export async function saveState(fs: FileSystem, paths: ChainPaths, state: ChainS
   await writeAtomic(fs, statePath(paths), serializeState(state));
 }
 
-/** Rewrites `backlog.md` at the configured path from the loaded specs and state. */
-export async function regenerateBacklog(fs: FileSystem, paths: ChainPaths, chain: LoadedChain): Promise<void> {
+/** Rewrites `backlog.md` at the configured path from the loaded specs and state, with the statuses at `now`. */
+export async function regenerateBacklog(fs: FileSystem, paths: ChainPaths, chain: LoadedChain, now: string): Promise<void> {
   const { config, items, invalid, state } = chain;
   const text = renderBacklog({
     items,
     invalid,
-    statuses: computeStatuses(items, invalid, state),
+    statuses: computeStatuses(items, invalid, state, now),
     backlogPath: config.backlog,
     specsDir: config.specsDir,
   });
@@ -318,7 +318,7 @@ function invalidSpecNotices(chain: LoadedChain): Notice[] {
  * Session start of a session marked by the chain: loads the chain files and regenerates `backlog.md`.
  * Problems become notices for the operator; filesystem errors are reported, never thrown.
  */
-export async function prepareChain(fs: FileSystem, paths: ChainPaths): Promise<PrepareResult> {
+export async function prepareChain(fs: FileSystem, paths: ChainPaths, now: string): Promise<PrepareResult> {
   try {
     const loaded = await loadChain(fs, paths);
     if (loaded.kind === "not_initialized") return notStarted(NOT_INITIALIZED_MESSAGE);
@@ -328,7 +328,7 @@ export async function prepareChain(fs: FileSystem, paths: ChainPaths): Promise<P
     if (loaded.kind === "state_error") {
       return notStarted(`invalid ${stateFileName(paths)} (left unchanged): ${errorList(loaded.errors)}`);
     }
-    await regenerateBacklog(fs, paths, loaded.chain);
+    await regenerateBacklog(fs, paths, loaded.chain, now);
     return { chain: loaded.chain, notices: invalidSpecNotices(loaded.chain) };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

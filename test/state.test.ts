@@ -40,6 +40,17 @@ describe("parseState", () => {
     });
   });
 
+  it("accepts the retry time of a failed item and rejects one that is not a timestamp", () => {
+    const base = { status: "failed", attempts: 1, updatedAt: "2026-12-11T19:30:00.000Z" };
+    const raw = { version: 1, items: { A: { ...base, retryAt: "2026-12-11T19:31:00.000Z" } } };
+
+    expect(parseState(raw)).toEqual({ ok: true, state: raw });
+    expect(parseState({ version: 1, items: { A: { ...base, retryAt: "soon" }, B: { ...base, retryAt: 5 } } })).toEqual({
+      ok: false,
+      errors: ["A.retryAt must be an ISO timestamp", "B.retryAt must be an ISO timestamp"],
+    });
+  });
+
   it.each([null, [], { version: 2, items: {} }, { version: 1 }, { version: 1, items: [] }])(
     "rejects a malformed root: %j",
     (raw) => {

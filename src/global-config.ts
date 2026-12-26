@@ -1,4 +1,5 @@
 import { check, isRecord, object, oneOf, type Validator } from "./config.ts";
+import type { FileSystem } from "./files.ts";
 
 export const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] as const;
 export type Weekday = (typeof WEEKDAYS)[number];
@@ -65,4 +66,18 @@ export function serializeGlobalConfig(config: GlobalConfig): string {
   const reset = config.quotaWeeklyReset;
   const value = reset ? { quotaWeeklyReset: { day: reset.day, time: reset.time, timezone: reset.timezone } } : {};
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/**
+ * Reads and validates the global settings file at `path`. A missing file yields the defaults; a file that is not JSON
+ * is an error like any invalid content.
+ */
+export async function readGlobalConfig(fs: FileSystem, path: string): Promise<GlobalConfigResult> {
+  const text = await fs.readText(path);
+  if (text === null) return resolveGlobalConfig(undefined);
+  try {
+    return resolveGlobalConfig(JSON.parse(text));
+  } catch (error) {
+    return { ok: false, errors: [`not valid JSON: ${(error as Error).message}`] };
+  }
 }

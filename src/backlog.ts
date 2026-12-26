@@ -26,6 +26,7 @@ const OPERATOR_STATUSES: ReadonlySet<Status> = new Set<Status>([
 const STATUS_LABELS: Readonly<Record<Status, string>> = {
   ready: "ready",
   waiting: "waiting",
+  retry_wait: "retry pending",
   in_progress: "in progress",
   done: "done",
   built_awaiting_check: "built, awaiting operator",

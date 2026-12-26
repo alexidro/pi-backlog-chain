@@ -34,11 +34,22 @@ import {
   type AnalystFolder,
   type LockOwner,
 } from "../../src/analyst.ts";
+import {
+  capReached,
+  newRunRecord,
+  sessionCost,
+  updateRunRecord,
+  withExtraCost,
+  withSessionCost,
+  writeRunRecord,
+  type CostEntry,
+} from "../../src/caps.ts";
 import { DEFAULT_CONFIG, type ChainConfig, type Executor } from "../../src/config.ts";
 import {
   FREEZE_COMMAND,
   NEXT_COMMAND,
   NOTE_COMMAND,
+  RELAUNCH_ARGUMENT,
   START_COMMAND,
   STOP_COMMAND,
   THAW_COMMAND,
@@ -50,6 +61,8 @@ import {
   freezeRecord,
   invalidFreezeMessage,
   isFrozenSession,
+  isSameQuotaWait,
+  isSessionFilePath,
   isThawOf,
   noteDelivery,
   noteMessage,
@@ -78,6 +91,7 @@ import {
   type ControlFile,
   type FreezePhase,
   type FreezeRecord,
+  type QuotaFreeze,
   type ResumeOffer,
 } from "../../src/control.ts";
 import { batchMode, resolveExecutor } from "../../src/executor.ts";
@@ -145,6 +159,7 @@ import {
   isLiveBatchSession,
   kickoffFailed,
   kickoffFailedReason,
+  markUnrecoverable,
   revertBatch,
   startBatch,
   validateBatchMember,
@@ -153,8 +168,26 @@ import {
   type ReportStatus,
   type ReportVerification,
 } from "../../src/report.ts";
+import {
+  classifyError,
+  displayTime,
+  earliestRetry,
+  quotaLoopReason,
+  quotaWakeAt,
+  retrySummary,
+  scheduleRetries,
+  timerDelayMs,
+  type ProviderResponse,
+  type QuotaError,
+} from "../../src/retry.ts";
 import { selectBatch } from "../../src/selection.ts";
-import { detectSubagents, discoverAgents, type SubagentsDetection } from "../../src/subagents.ts";
+import {
+  SUBAGENT_WAITING_TOOLS,
+  detectSubagents,
+  discoverAgents,
+  subagentsCostTotal,
+  type SubagentsDetection,
+} from "../../src/subagents.ts";
 import {
   BACKLOG_FILE_CHOICES,
   BACKLOG_QUESTIONNAIRE,
@@ -199,24 +232,36 @@ import {
   type SetupOutcome,
   type SetupPlan,
 } from "../../src/setup.ts";
-import type { GlobalConfig } from "../../src/global-config.ts";
+import { readGlobalConfig, type GlobalConfig, type QuotaWeeklyReset } from "../../src/global-config.ts";
 import { EMPTY_STATE, type ChainState } from "../../src/state.ts";
 import { computeStatuses } from "../../src/status.ts";
 import {
   REVIEW_TIMEOUT_MS,
   TEST_TIMEOUT_MS,
   changedAfterCommitMessage,
+  parseReviewerEvents,
   reviewPolicy,
   reviewerArgs,
+  reviewerBlock,
   reviewerPrompt,
   reviewerVerdict,
   testCommandArgs,
   unrecordedCommitMessage,
   verifyItem,
   writeCommittedOutcome,
+  type ReviewerBlock,
   type TestRun,
   type Verdict,
 } from "../../src/verification.ts";
+import {
+  LAUNCH_ENV,
+  createRunWatchdog,
+  heartbeatFor,
+  heartbeatPath,
+  hungReason,
+  serializeHeartbeat,
+  type RunWatchdog,
+} from "../../src/watchdog.ts";
 
 const TEMPLATES_DIR = fileURLToPath(new URL("../../templates/", import.meta.url));
 const SETUP_COMMAND = "/backlog-chain-setup";
@@ -282,7 +327,7 @@ async function loadOrThrow(paths: ChainPaths): Promise<LoadedChain> {
 async function persist(paths: ChainPaths, chain: LoadedChain, state: ChainState): Promise<LoadedChain> {
   const next = { ...chain, state };
   await saveState(files, paths, state);
-  await regenerateBacklog(files, paths, next);
+  await regenerateBacklog(files, paths, next, now());
   return next;
 }
 
@@ -312,10 +357,15 @@ const applyTitle = (ctx: ExtensionContext, sessionMarker: SessionMarker) => {
 };
 
 const emptyQueueMessage = (chain: LoadedChain): string => {
-  const statuses = [...computeStatuses(chain.items, chain.invalid, chain.state).values()];
+  const at = now();
+  const statuses = [...computeStatuses(chain.items, chain.invalid, chain.state, at).values()];
   const needOperator = statuses.filter((entry) => NEEDS_OPERATOR.has(entry.status)).length;
   const parked = statuses.filter((entry) => entry.status === "parked_dependency").length;
-  return `Chain listening: no ready items (${needOperator} need the operator, ${parked} parked; see ${chain.config.backlog}). It starts again when ${chain.config.specsDir} changes.`;
+  const retrying = statuses.filter((entry) => entry.status === "retry_wait").length;
+  const nextRetry = earliestRetry(chain.state, at);
+  const retryText = nextRetry ? `, ${retrying} waiting to retry` : "";
+  const wakeText = nextRetry ? ` or at the next retry (${displayTime(nextRetry)})` : "";
+  return `Chain listening: no ready items (${needOperator} need the operator, ${parked} parked${retryText}; see ${chain.config.backlog}). It starts again when ${chain.config.specsDir} changes${wakeText}.`;
 };
 
 /** True while the process `pid` exists, even one this user cannot signal. */
@@ -336,18 +386,28 @@ const realTimers: Timers = {
   clearInterval: (handle) => clearInterval(handle as NodeJS.Timeout),
 };
 
-/** What the listener of a listening chain needs from the configuration, as plain data. */
+/** What the listener of a listening chain needs from the configuration and the state, as plain data. */
 interface ListenerConfig {
   readonly specsDir: string;
   readonly debounceMs: number;
   readonly pollMs: number;
+  /** The earliest retry time of a failed item (ISO): the chain wakes up then even if nothing else changes. */
+  readonly retryAt?: string;
 }
 
-const listenerConfig = (paths: ChainPaths, config: LoadedChain["config"]): ListenerConfig => ({
-  specsDir: join(paths.root, config.specsDir),
-  debounceMs: config.watcher.debounceSeconds * 1000,
-  pollMs: config.watcher.fallbackPollMinutes * 60_000,
-});
+const listenerConfig = (paths: ChainPaths, chain: LoadedChain): ListenerConfig => {
+  const retryAt = earliestRetry(chain.state, now());
+  return {
+    specsDir: join(paths.root, chain.config.specsDir),
+    debounceMs: chain.config.watcher.debounceSeconds * 1000,
+    pollMs: chain.config.watcher.fallbackPollMinutes * 60_000,
+    ...(retryAt ? { retryAt } : {}),
+  };
+};
+
+/** The delay of the retry wake-up of a listener, one second after the retry time so the item is ready by then. */
+const retryWakeDelay = (config: ListenerConfig): number | undefined =>
+  config.retryAt === undefined ? undefined : timerDelayMs(config.retryAt, Date.now()) + 1000;
 
 /** The watcher on the specs folder (absent when it could not be opened) and the scheduler of the wake-ups. */
 interface Listener {
@@ -363,7 +423,9 @@ async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[],
   try {
     const paths = chainPaths(fresh);
     const chain = await loadOrThrow(paths);
-    const { state, closed } = closeBatch(chain.state, ids, kickoffFailedReason(message), now());
+    const closing = closeBatch(chain.state, ids, kickoffFailedReason(message), now());
+    const { closed } = closing;
+    const state = scheduleRetries(closing.state, closed, chain.config.retry, now());
     // Nothing still in_progress: the session ran and agent_settled already closed the batch.
     if (closed.length === 0) {
       report(fresh, { level: "error", message: `Chain session error: ${message}` });
@@ -374,7 +436,7 @@ async function closeUnsentBatch(fresh: ExtensionContext, ids: readonly string[],
     showPaused(fresh);
     report(fresh, {
       level: "error",
-      message: `Chain stopped: could not send the kickoff (${message}); ${closed.join(", ")} closed as failed attempt(s). Run ${START_COMMAND} to resume.`,
+      message: `Chain stopped: could not send the kickoff (${message}); ${closed.join(", ")} closed as failed attempt(s) (${retrySummary(state, closed)}). Run ${START_COMMAND} to resume.`,
     });
   } catch (error) {
     await releaseChainLock(chainPaths(fresh));
@@ -748,6 +810,49 @@ const RESUME_OFFER_FALLBACK_MS = 5000;
 /** A `chain_report` call aborted during verification: nothing is recorded and the chain is not stopped. */
 class AbortedReport extends Error {}
 
+/**
+ * The final reviewer could not run because of a quota block or an unrecoverable error: nothing is recorded, the run
+ * is aborted and its settle freezes or stops the chain. `model` is the reviewer's `review.model`, when set.
+ */
+class ReviewerBlocked extends Error {
+  constructor(
+    readonly block: ReviewerBlock,
+    readonly model: string | undefined,
+  ) {
+    super(`the final reviewer could not run (${block.cause})`);
+  }
+}
+
+/** Usage as `pi.appendUsage` takes it. */
+type UsageRecord = Parameters<ExtensionAPI["appendUsage"]>[0];
+
+/** Why a batch run cannot go on until the account works again: a quota block or an unrecoverable error. */
+interface RunBlock {
+  /** The error text. */
+  readonly cause: string;
+  readonly error: QuotaError | { readonly kind: "unrecoverable" };
+  /** The blocked model when it is not the session's: the final reviewer's `review.model`. */
+  readonly model?: string;
+}
+
+/**
+ * Tools the watchdog counts as alive while open: `chain_report` (its tests and final review have their own timeouts)
+ * and the pi-subagents tools that wait for children.
+ */
+const WATCHDOG_ALIVE_TOOLS: readonly string[] = ["chain_report", ...SUBAGENT_WAITING_TOOLS];
+
+/** The message of the quota test call: the cheapest request that proves the account answers again. */
+const QUOTA_PROBE_PROMPT = "Reply with OK.";
+const QUOTA_PROBE_MAX_TOKENS = 16;
+/** How long a quota test call that finds the session busy waits before it tries again. */
+const QUOTA_BUSY_RETRY_MS = 60_000;
+
+const WAKE_SOURCE_TEXT = {
+  error: "the reset time stated in the error",
+  weekly: "the weekly reset of the global settings",
+  poll: "retry.quotaPollMinutes, since the error gave no reset time",
+} as const;
+
 const savedNote = (saved: SaveResult) =>
   saved.kind === "saved" ? `; their changes are saved on ${saved.branch} and the working tree was reset` : "";
 
@@ -805,6 +910,34 @@ export default function (pi: ExtensionAPI) {
   /** The pending startup notice (see `offerResume`) and its timer; both are cleared at every session shutdown. */
   let pendingResumeOffer: { readonly ctx: ExtensionContext; readonly offer: ResumeOffer } | undefined;
   let resumeOfferTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The command the startup notice put in the editor, until a chain step makes it stale (see `dropResumeOffer`). */
+  let prefilledCommand: string | undefined;
+  /** `watchdogMinutes` of the project, read at the start of a batch session; undefined in any other session. */
+  let batchWatchdogMinutes: number | undefined;
+  /** The watchdog of the batch run going on; undefined when no run is watched (see `watchRun`). */
+  let runWatchdog: RunWatchdog | undefined;
+  /** The heartbeat writes in order, so the removal at the settle always comes after the last write. */
+  let heartbeatWrites: Promise<unknown> = Promise.resolve();
+  /** Set when the watchdog stopped a hung run: its settle closes the items as a crash. */
+  let hungRun: string | undefined;
+  /** The error the last low-level run ended on (its last assistant message); undefined when it ended well. */
+  let lastRunError: { readonly message: string; readonly response?: ProviderResponse } | undefined;
+  /** The provider's last error response, when Pi reported it; a successful response clears it. */
+  let lastErrorResponse: ProviderResponse | undefined;
+  /** Set by `chain_report` when the final reviewer is blocked by a quota or an unrecoverable error. */
+  let blockedReview: RunBlock | undefined;
+  /** Timer of the next quota test call (see `scheduleQuotaWake`). */
+  let quotaTimer: unknown;
+  /**
+   * Counts the session instances of this extension: `session_shutdown` moves it on, so asynchronous work started in
+   * a session (a quota test call) can tell that its `ctx` and `pi` are stale.
+   */
+  let sessionGeneration = 0;
+  /**
+   * How many times a quota block was thawed in this batch session without any report since (see
+   * `QuotaFreeze.thaws`): a quota that comes back every time ends the batch instead of freezing again.
+   */
+  let quotaThawsWithoutReport = 0;
 
   /** True in a session the chain opened for itself (batch or listening); false in ordinary and analysis sessions. */
   const isChainSession = () => marker !== undefined && marker.kind !== "analysis";
@@ -873,6 +1006,7 @@ export default function (pi: ExtensionAPI) {
       });
     }
     scheduler.start();
+    scheduler.wakeAfter(retryWakeDelay(config));
     listener = started;
   };
 
@@ -936,14 +1070,251 @@ export default function (pi: ExtensionAPI) {
     (args) =>
       pi.exec("git", [...args], { cwd, timeout: args[0] === "commit" ? TEST_TIMEOUT_MS : GIT_TIMEOUT_MS });
 
+  /** What the pi-subagents RPC needs: this session's event bus, request ids and timers. */
+  const subagentsEnv = () => ({ bus: pi.events, newRequestId: randomUUID, timers: realTimers });
+
   /** Pings pi-subagents on this session's event bus and checks the registered tools (see `detectSubagents`). */
   const detectSubagentsNow = () =>
-    detectSubagents({
-      bus: pi.events,
-      newRequestId: randomUUID,
-      timers: realTimers,
-      toolNames: () => pi.getAllTools().map((tool) => tool.name),
+    detectSubagents({ ...subagentsEnv(), toolNames: () => pi.getAllTools().map((tool) => tool.name) });
+
+  /**
+   * Records this batch session's cost in the run record, for `maxCostPerChain`: what Pi counts for the session
+   * (including the final reviewer and the pi-subagents children it recorded), or pi-subagents' own total when it is
+   * higher (it also counts async children nobody waited for). Best effort: a failure is only reported.
+   */
+  const recordSessionCost = async (ctx: ExtensionContext, paths: ChainPaths) => {
+    try {
+      const own = sessionCost(ctx.sessionManager.getEntries() as unknown as readonly CostEntry[]);
+      const subagents = batchSubagents?.detected ? await subagentsCostTotal(subagentsEnv()) : undefined;
+      const sessionId = ctx.sessionManager.getSessionId();
+      await updateRunRecord(files, paths, now(), (record) => withSessionCost(record, sessionId, Math.max(own, subagents ?? 0)));
+    } catch (error) {
+      report(ctx, { level: "warning", message: `Chain cost not recorded: ${errorText(error)}` });
+    }
+  };
+
+  /**
+   * Starts watching the run of a live batch session (see `createRunWatchdog`): the heartbeat file is written while the
+   * run goes on, and a run without progress for `watchdogMinutes` is aborted and its items closed as after a crash.
+   * A second start in the same settle cycle (one of Pi's retries) only counts as progress.
+   */
+  const watchRun = (ctx: ExtensionContext, watchdogMinutes: number) => {
+    if (runWatchdog) {
+      runWatchdog.start();
+      return;
+    }
+    const path = heartbeatPath(chainPaths(ctx));
+    const launch = process.env[LAUNCH_ENV];
+    runWatchdog = createRunWatchdog(
+      {
+        watchdogMinutes,
+        aliveTools: WATCHDOG_ALIVE_TOOLS,
+        onBeat: (lastProgressMs) => {
+          const text = serializeHeartbeat(heartbeatFor(process.pid, launch, lastProgressMs, watchdogMinutes, Date.now()));
+          heartbeatWrites = heartbeatWrites.then(() => writeAtomic(files, path, text)).catch(() => {});
+        },
+        onHung: () => {
+          hungRun = hungReason(watchdogMinutes);
+          report(ctx, { level: "error", message: `Chain watchdog: ${hungRun}; its items are closed as failed attempts` });
+          ctx.abort();
+        },
+      },
+      realTimers,
+      Date.now,
+    );
+    runWatchdog.start();
+  };
+
+  /** Stops the watchdog and removes the heartbeat file, after any write still in flight. Idempotent. */
+  const unwatchRun = async (paths: ChainPaths) => {
+    runWatchdog?.stop();
+    runWatchdog = undefined;
+    await heartbeatWrites;
+    await files.remove(heartbeatPath(paths)).catch(() => false);
+  };
+
+  /** The weekly quota reset of the global settings; an unreadable or invalid file is reported and ignored. */
+  const weeklyQuotaReset = async (ctx: ExtensionContext): Promise<QuotaWeeklyReset | undefined> => {
+    const file = globalConfigFile();
+    const loaded = await readGlobalConfig(files, file).catch((error: unknown) => ({ ok: false as const, errors: [errorText(error)] }));
+    if (loaded.ok) return loaded.config.quotaWeeklyReset;
+    report(ctx, { level: "warning", message: `Global settings ${file} ignored for the quota wait: ${loaded.errors.join("; ")}` });
+    return undefined;
+  };
+
+  /**
+   * The quota test call: one tiny request to the blocked model (the reviewer's `review.model` when given as
+   * `provider/id`, otherwise the session's). Returns its cost and, when it failed, the error text.
+   */
+  const probeQuota = async (ctx: ExtensionContext, modelName: string | undefined): Promise<{ error?: string; cost: number }> => {
+    const slash = modelName?.indexOf("/") ?? -1;
+    const named = modelName && slash > 0 ? ctx.modelRegistry.find(modelName.slice(0, slash), modelName.slice(slash + 1)) : undefined;
+    const model = named ?? ctx.model;
+    if (!model) return { error: "no model is selected for the test call", cost: 0 };
+    try {
+      const message = await ctx.modelRegistry.complete(
+        model,
+        { messages: [{ role: "user", content: QUOTA_PROBE_PROMPT, timestamp: Date.now() }] },
+        { maxTokens: QUOTA_PROBE_MAX_TOKENS },
+      );
+      const cost = message.usage?.cost?.total ?? 0;
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        return { error: message.errorMessage ?? `the test call ended as ${message.stopReason}`, cost };
+      }
+      return { cost };
+    } catch (error) {
+      return { error: errorText(error), cost: 0 };
+    }
+  };
+
+  const clearQuotaWake = () => {
+    if (quotaTimer !== undefined) realTimers.clearTimeout(quotaTimer);
+    quotaTimer = undefined;
+  };
+
+  /**
+   * Plans the quota test call at `wakeAt`, replacing an earlier one. The timer, and a test call already running, die
+   * with this session instance (see `sessionGeneration`).
+   */
+  const scheduleQuotaWake = (ctx: ExtensionContext, wakeAt: string) => {
+    clearQuotaWake();
+    const generation = sessionGeneration;
+    quotaTimer = realTimers.setTimeout(() => {
+      quotaTimer = undefined;
+      if (generation !== sessionGeneration) return;
+      void quotaWake(ctx, generation).catch(() => {});
+    }, timerDelayMs(wakeAt, Date.now()));
+  };
+
+  const minutesFromNow = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+  /**
+   * The quota test call of a chain frozen by a quota block: when it succeeds the chain thaws its frozen session (the
+   * thaw command is dispatched, since only a command can switch sessions); otherwise the next call is planned with
+   * the same rules (`quotaWakeAt`) and written to the freeze file. Nothing happens when the chain was thawed, given
+   * up or frozen by the operator meanwhile, nor once this session instance is gone (`generation`): its `ctx` and `pi`
+   * are stale then, and the freeze file belongs to whoever replaced it.
+   */
+  const quotaWake = async (ctx: ExtensionContext, generation: number) => {
+    const current = () => generation === sessionGeneration;
+    const paths = chainPaths(ctx);
+    let pollMinutes = DEFAULT_CONFIG.retry.quotaPollMinutes;
+    try {
+      const freeze = await readFreeze(files, paths);
+      if (!current() || freeze.kind !== "present" || !freeze.value.quota) return;
+      const quota = freeze.value.quota;
+      // A timer capped at its longest delay, or a wake-up another process moved later.
+      if (Date.now() < Date.parse(quota.wakeAt)) return scheduleQuotaWake(ctx, quota.wakeAt);
+      if (!ctx.isIdle()) return scheduleQuotaWake(ctx, new Date(Date.now() + QUOTA_BUSY_RETRY_MS).toISOString());
+      pollMinutes = (await loadOrThrow(paths)).config.retry.quotaPollMinutes;
+      if (!current()) return;
+      const probe = await probeQuota(ctx, quota.model);
+      if (!current()) return;
+      if (probe.cost > 0) await updateRunRecord(files, paths, now(), (record) => withExtraCost(record, probe.cost));
+      if (!current()) return;
+      if (probe.error === undefined) {
+        report(ctx, { level: "info", message: "Quota test call succeeded: the chain thaws its frozen session" });
+        // Planned before the thaw: a thaw that switches sessions clears it; one refused or failed without a switch
+        // leaves the chain frozen, and the test call comes again instead of waiting for an operator who may not be there.
+        scheduleQuotaWake(ctx, minutesFromNow(pollMinutes));
+        pi.sendUserMessage(THAW_COMMAND, { expandPromptTemplates: true });
+        return;
+      }
+      const classified = classifyError(probe.error, undefined, now());
+      const weekly = quota.source === "weekly" || (classified.kind === "quota" && classified.weekly);
+      const error: QuotaError = classified.kind === "quota" ? { ...classified, weekly } : { kind: "quota", weekly };
+      const wake = quotaWakeAt(error, await weeklyQuotaReset(ctx), pollMinutes, now());
+      // Read again just before the write: a thaw, a give-up or a new freeze may have happened during the call.
+      const latest = await readFreeze(files, paths);
+      if (!current() || !isSameQuotaWait(latest, freeze.value.sessionId)) return;
+      await writeFreeze(files, paths, { ...latest.value, quota: { ...latest.value.quota, wakeAt: wake.at, source: wake.source } });
+      if (!current()) return;
+      report(ctx, {
+        level: "info",
+        message: `Quota still blocked (${probe.error}): next test call at ${displayTime(wake.at)}, from ${WAKE_SOURCE_TEXT[wake.source]}`,
+      });
+      scheduleQuotaWake(ctx, wake.at);
+    } catch (error) {
+      if (!current()) return;
+      const at = minutesFromNow(pollMinutes);
+      report(ctx, { level: "warning", message: `Quota test call not made (${errorText(error)}): trying again at ${displayTime(at)}` });
+      scheduleQuotaWake(ctx, at);
+    }
+  };
+
+  /**
+   * A batch run ended on a quota block: the chain freezes itself, with its items still in progress and no attempt
+   * counted, and plans the test call that thaws it (see `quotaWakeAt`). A session without a file cannot be thawed:
+   * the chain then pauses as after Escape.
+   */
+  const freezeForQuota = async (
+    ctx: ExtensionContext,
+    batch: readonly string[],
+    block: RunBlock & { readonly error: QuotaError },
+    phase: FreezePhase,
+  ) => {
+    const paths = chainPaths(ctx);
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    try {
+      if (sessionFile === undefined || !isSessionFilePath(sessionFile)) {
+        throw new Error(`this session is not saved to a file, so ${THAW_COMMAND} could not reopen it`);
+      }
+      const chain = await loadOrThrow(paths);
+      const wake = quotaWakeAt(block.error, await weeklyQuotaReset(ctx), chain.config.retry.quotaPollMinutes, now());
+      const quota: QuotaFreeze = {
+        cause: block.cause,
+        wakeAt: wake.at,
+        source: wake.source,
+        ...(block.model ? { model: block.model } : {}),
+        ...(quotaThawsWithoutReport > 0 ? { thaws: quotaThawsWithoutReport } : {}),
+      };
+      const input = { sessionId: ctx.sessionManager.getSessionId(), sessionFile, batch, phase, frozenAt: now(), pid: process.pid };
+      await writeFreeze(files, paths, { ...freezeRecord(input, chain.state), quota });
+      chainActive = false;
+      // Giving up the freeze later closes the open items as interrupted: no batch is paused in this process any more.
+      leftoverSessionMarker = undefined;
+      applyEvent({ type: "freeze" });
+      showState(ctx, listeningState);
+      const open = openItems(chain.state, batch);
+      report(ctx, {
+        level: "warning",
+        message: `Chain frozen by a quota block (${block.cause}). ${open.length > 0 ? `${open.join(", ")} stay in progress, ` : ""}no attempt is counted. A test call at ${displayTime(wake.at)} (from ${WAKE_SOURCE_TEXT[wake.source]}) thaws this session when it succeeds; ${THAW_COMMAND} thaws it now.`,
+      });
+      scheduleQuotaWake(ctx, wake.at);
+    } catch (error) {
+      // As after Escape: the items stay in progress, and writing to the agent continues the batch.
+      applyEvent({ type: "stop" });
+      showPaused(ctx);
+      report(ctx, {
+        level: "error",
+        message: `Chain paused on a quota block (${block.cause}), but it could not freeze itself: ${errorText(error)}. When the quota is back, write to the agent to continue the batch, or run ${START_COMMAND}.`,
+      });
+    }
+  };
+
+  /**
+   * A batch run ended on an unrecoverable error (credentials, billing): the chain stops at once, as after Escape (it
+   * keeps its lock and writing to the agent continues the batch). Its items stay in progress with the cause as their
+   * reason, so `backlog.md` shows it, and no attempt is counted, also when `/backlog-chain-start` closes them later.
+   */
+  const stopOnUnrecoverable = async (ctx: ExtensionContext, batch: readonly string[], cause: string) => {
+    let open: readonly string[] = batch;
+    try {
+      const paths = chainPaths(ctx);
+      const chain = await loadOrThrow(paths);
+      open = openItems(chain.state, batch);
+      await persist(paths, chain, markUnrecoverable(chain.state, open, cause, now()));
+    } catch (error) {
+      report(ctx, { level: "warning", message: `The cause of the stop could not be recorded on the items: ${errorText(error)}` });
+    }
+    applyEvent({ type: "stop" });
+    showPaused(ctx);
+    const items = open.length > 0 ? ` ${open.join(", ")} stay in progress and no attempt is counted.` : "";
+    report(ctx, {
+      level: "error",
+      message: `Chain stopped by an unrecoverable error: ${cause}.${items} Fix the account (credentials, billing), then write to the agent to continue the batch, or run ${START_COMMAND}.`,
     });
+  };
 
   /** Whether the executor can be pi-subagents: a configured `direct` never needs the ping. */
   const subagentsDetectedFor = async (configured: Executor) =>
@@ -1005,8 +1376,15 @@ export default function (pi: ExtensionAPI) {
           signal,
           timeout: REVIEW_TIMEOUT_MS,
         });
-        const answer = run.stderr.trim() === "" ? run.stdout : `${run.stdout}\n\n--- stderr ---\n${run.stderr}`;
+        const events = parseReviewerEvents(run.stdout);
+        // Counted in this session's cost, which the chain's cost cap reads (see `recordSessionCost`).
+        for (const entry of events.usages) {
+          pi.appendUsage({ kind: "chain-reviewer", provider: entry.provider, model: entry.model, usage: entry.usage as UsageRecord["usage"], note: params.item });
+        }
+        const answer = run.stderr.trim() === "" ? events.answer : `${events.answer}\n\n--- stderr ---\n${run.stderr}`;
         await writeAtomic(files, verificationFile("review-answer.md"), answer);
+        const blocked = reviewerBlock(run, now());
+        if (blocked) throw new ReviewerBlocked(blocked, config.review.model);
         return reviewerVerdict(run);
       };
     }
@@ -1089,6 +1467,14 @@ export default function (pi: ExtensionAPI) {
           }
         } catch (error) {
           if (error instanceof AbortedReport) throw error;
+          if (error instanceof ReviewerBlocked) {
+            // The run ends here and agent_settled freezes the chain (quota) or stops it (credentials, billing).
+            blockedReview = { cause: error.block.cause, error: error.block.error, ...(error.model ? { model: error.model } : {}) };
+            ctx.abort();
+            throw new Error(
+              `${params.item} was not verified: ${error.message}. Nothing was recorded and the working tree is left as it is: end your turn now, the chain resumes this item when the account works again.`,
+            );
+          }
           stopChain(ctx, `${params.item} could not be verified or saved: ${errorText(error)}`);
           throw new Error(`${errorText(error)}. ${END_TURN}`);
         }
@@ -1108,7 +1494,8 @@ export default function (pi: ExtensionAPI) {
             ? applyVerification(fresh.state, params, manualCheck, verification, now())
             : applyReport(fresh.state, params, manualCheck, now());
           if (!outcome.ok) throw new Error(outcome.error);
-          const state = saved.kind === "saved" ? withFailedBranch(outcome.state, [params.item], saved.branch) : outcome.state;
+          const branched = saved.kind === "saved" ? withFailedBranch(outcome.state, [params.item], saved.branch) : outcome.state;
+          const state = scheduleRetries(branched, [params.item], fresh.config.retry, now());
           return { fresh, recorded: outcome.recorded, state };
         };
         const { fresh, recorded, state } = await computeOutcome().catch((error: unknown) => {
@@ -1120,7 +1507,7 @@ export default function (pi: ExtensionAPI) {
           const written = await writeCommittedOutcome(
             {
               saveState: () => saveState(files, paths, state),
-              regenerateBacklog: () => regenerateBacklog(files, paths, { ...fresh, state }),
+              regenerateBacklog: () => regenerateBacklog(files, paths, { ...fresh, state }, now()),
             },
             sleep,
           );
@@ -1144,6 +1531,8 @@ export default function (pi: ExtensionAPI) {
           if (stopped) stopChain(ctx, stopped);
         }
 
+        // A report shows the account works for this batch: a later quota block may freeze it again.
+        quotaThawsWithoutReport = 0;
         const remaining = batchItems.filter((id) => state.items[id]?.status === "in_progress");
         const next = stopped
           ? `${stopped}. ${END_TURN}`
@@ -1303,11 +1692,12 @@ export default function (pi: ExtensionAPI) {
     const closing = closeLeftovers(chain.state, leftoverSessionMarker, now());
     if (closing.closed.length === 0) return chain;
     const ids = closing.closed.map((entry) => entry.id);
+    const closed = scheduleRetries(closing.state, ids, chain.config.retry, now());
     // Saved before the state is written: if saving fails the items stay in_progress and the next start tries again.
-    const { state, saved } = await saveFailedChanges(ctx, paths, chain, closing.state, ids);
+    const { state, saved } = await saveFailedChanges(ctx, paths, chain, closed, ids);
     for (const reason of new Set(closing.closed.map((entry) => entry.reason))) {
       const reasonIds = closing.closed.filter((entry) => entry.reason === reason).map((entry) => entry.id);
-      const message = `${reasonIds.join(", ")} closed as failed attempt(s): ${reason}${savedNote(saved)}`;
+      const message = `${reasonIds.join(", ")} closed as failed attempt(s): ${reason}${savedNote(saved)}. ${retrySummary(state, reasonIds)}.`;
       report(ctx, { level: "warning", message });
     }
     return persist(paths, chain, state);
@@ -1344,10 +1734,15 @@ export default function (pi: ExtensionAPI) {
     chain = await applyQueuedPromotions(ctx, paths, chain);
 
     // An empty queue needs no clean tree: a listening chain must survive the operator's uncommitted work.
-    const batch = selectBatch(chain.items, computeStatuses(chain.items, chain.invalid, chain.state), chain.config.pointBudget);
+    const statuses = computeStatuses(chain.items, chain.invalid, chain.state, now());
+    const batch = selectBatch(chain.items, statuses, chain.config.pointBudget);
     if (batch.length === 0) {
-      return { kind: "empty" as const, message: emptyQueueMessage(chain), listen: listenerConfig(paths, chain.config) };
+      return { kind: "empty" as const, message: emptyQueueMessage(chain), listen: listenerConfig(paths, chain) };
     }
+
+    // Checked only when there is work to start, so a chain that only listens is never paused by them.
+    const cap = capReached(await updateRunRecord(files, paths, now()), chain.config, now());
+    if (cap) return { kind: "cap" as const, message: cap.message };
 
     // After the leftovers are saved and cleaned: any change still there is not the chain's (a session that edited
     // files after its last report, or the operator's own work) and would end up in the next item's commit.
@@ -1395,6 +1790,8 @@ export default function (pi: ExtensionAPI) {
       chainActive = false;
       showListening(ctx);
       if (!wasListening || !listener) startListener(ctx, empty.listen);
+      // A wake-up that found nothing may have new retry times to wait for (a retry that was taken, or failed again).
+      else listener.scheduler.wakeAfter(retryWakeDelay(empty.listen));
       return;
     }
     const result = await ctx.newSession({
@@ -1437,6 +1834,14 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (!next) return;
+    if (next.kind === "cap") {
+      pauseChain(ctx);
+      report(ctx, {
+        level: "warning",
+        message: `Chain paused: ${next.message}. Run ${START_COMMAND} to start it again: the caps count from that start.`,
+      });
+      return;
+    }
     if (next.kind === "empty") {
       await releaseChainLock(paths);
       // A stop typed while the step ran: the chain pauses instead of listening.
@@ -1506,14 +1911,21 @@ export default function (pi: ExtensionAPI) {
    * file found gone while this instance is frozen means the operator gave up the frozen session: the chain is paused
    * and the step goes on. Returns true when the step can run.
    */
-  const controlAllowsStep = async (ctx: ExtensionCommandContext, command: string, dispatchedByChain: boolean) => {
+  const controlAllowsStep = async (ctx: ExtensionCommandContext, command: string, dispatchedByChain: boolean, relaunch: boolean) => {
     const paths = chainPaths(ctx);
     try {
       const freeze = await readFreeze(files, paths);
       const stop = await readStopFlag(files, paths);
       if (freeze.kind === "absent") await freezeGivenUp(ctx, paths);
-      const control = stepControl({ command, dispatchedByChain, state: listeningState, freezing, freeze, stop }, paths);
+      const control = stepControl({ command, relaunch, dispatchedByChain, state: listeningState, freezing, freeze, stop }, paths);
       switch (control.kind) {
+        case "quota_wait":
+          scheduleQuotaWake(ctx, control.quota.wakeAt);
+          report(ctx, {
+            level: "info",
+            message: `The launcher relaunched Pi while the chain is frozen by a quota block (${control.quota.cause}): a test call at ${displayTime(control.quota.wakeAt)} thaws it when it succeeds; ${THAW_COMMAND} thaws it now.`,
+          });
+          return false;
         case "stop_chain":
           stopChain(ctx, control.message);
           return false;
@@ -1534,12 +1946,21 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  /** Handler of `/backlog-chain-start` and `/backlog-chain-next`: typed by hand, the two behave the same. */
-  const chainCommand = (command: string) => async (_args: string, ctx: ExtensionCommandContext) => {
+  /**
+   * Handler of `/backlog-chain-start` and `/backlog-chain-next`: typed by hand, the two behave the same and start a new
+   * chain run (the caps count from then). `/backlog-chain-start --relaunch` comes from the optional launcher: it keeps
+   * the stop flag and the run record, and resumes a quota wait.
+   */
+  const chainCommand = (command: string) => async (args: string, ctx: ExtensionCommandContext) => {
     // The command the chain dispatched has arrived, whether or not the guards below let it run: the next wake-up may
-    // dispatch again. Only /backlog-chain-next is ever dispatched; /backlog-chain-start is always typed by hand.
+    // dispatch again. Only /backlog-chain-next is ever dispatched; /backlog-chain-start is typed by hand or passed by
+    // the launcher as Pi's first message.
     const dispatchedByChain = command === NEXT_COMMAND && nextDispatched;
     nextDispatched = false;
+    const relaunch = command === START_COMMAND && args.trim() === RELAUNCH_ARGUMENT;
+    // The launcher relaunched Pi to resume by itself: whatever this step decides (go on, wait for a quota, stay
+    // stopped), a resume command waiting in the editor is one stray Enter from a new chain run.
+    if (relaunch) dropResumeOffer(ctx);
     if (marker?.kind === "analysis") {
       report(ctx, {
         level: "warning",
@@ -1566,11 +1987,22 @@ export default function (pi: ExtensionAPI) {
     // Set before the control files are read: a freeze typed meanwhile is refused instead of racing with the step.
     cycleRunning = true;
     try {
-      if (!(await controlAllowsStep(ctx, command, dispatchedByChain))) return;
+      if (!(await controlAllowsStep(ctx, command, dispatchedByChain, relaunch))) return;
+      dropResumeOffer(ctx);
       stopReason = undefined;
+      if (!dispatchedByChain && !relaunch) await startRunRecord(ctx);
       await runChainStep(ctx);
     } finally {
       cycleRunning = false;
+    }
+  };
+
+  /** A start by the operator begins a new chain run: the caps count from now. A failed write is only reported. */
+  const startRunRecord = async (ctx: ExtensionContext) => {
+    try {
+      await writeRunRecord(files, chainPaths(ctx), newRunRecord(now()));
+    } catch (error) {
+      report(ctx, { level: "warning", message: `The chain caps could not be reset: ${errorText(error)}` });
     }
   };
 
@@ -1965,6 +2397,7 @@ export default function (pi: ExtensionAPI) {
     }
     leftoverSessionMarker = marker;
     chainActive = true;
+    quotaThawsWithoutReport = record.quota ? (record.quota.thaws ?? 0) + 1 : 0;
     listeningState = "frozen";
     applyEvent({ type: "thaw" });
     showState(ctx, listeningState);
@@ -1978,6 +2411,19 @@ export default function (pi: ExtensionAPI) {
     pendingResumeOffer = undefined;
   };
 
+  /**
+   * A chain step resumes the chain by itself: the startup notice is no longer wanted, and a command it already put in
+   * the editor is taken out while the editor still holds just that, so Enter cannot start a new chain run (caps reset,
+   * stop flag removed) by mistake. Text the operator typed is left alone.
+   */
+  const dropResumeOffer = (ctx: ExtensionContext) => {
+    clearResumeOffer();
+    const command = prefilledCommand;
+    prefilledCommand = undefined;
+    if (command === undefined || !ctx.hasUI) return;
+    if (ctx.ui.getEditorText().trim() === command) ctx.ui.setEditorText("");
+  };
+
   /** Sends the pending startup notice in `delayMs`, replacing an earlier timer. Text the operator typed is left alone. */
   const scheduleResumeOffer = (delayMs: number) => {
     const pending = pendingResumeOffer;
@@ -1989,7 +2435,10 @@ export default function (pi: ExtensionAPI) {
       const { ctx, offer } = pending;
       try {
         ctx.ui.notify(offer.message, offer.level);
-        if (offer.command !== undefined && ctx.ui.getEditorText().trim() === "") ctx.ui.setEditorText(offer.command);
+        if (offer.command !== undefined && ctx.ui.getEditorText().trim() === "") {
+          ctx.ui.setEditorText(offer.command);
+          prefilledCommand = offer.command;
+        }
       } catch {
         // The session was replaced meanwhile and its ctx is stale: the notice is no longer wanted.
       }
@@ -2026,6 +2475,12 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (event, ctx) => {
     marker = readMarker(ctx.sessionManager.getEntries());
     batchSubagents = undefined;
+    batchWatchdogMinutes = undefined;
+    hungRun = undefined;
+    lastRunError = undefined;
+    lastErrorResponse = undefined;
+    blockedReview = undefined;
+    quotaThawsWithoutReport = 0;
     const live = isLiveBatchSession(event.reason);
     leftoverSessionMarker = live ? marker : undefined;
     chainActive = false;
@@ -2044,7 +2499,7 @@ export default function (pi: ExtensionAPI) {
       report(ctx, { level: "warning", message: "Chain not started: the project is not trusted, chain files not read" });
       return;
     }
-    const { chain, notices } = await prepareChain(files, chainPaths(ctx));
+    const { chain, notices } = await prepareChain(files, chainPaths(ctx), now());
     for (const notice of notices) report(ctx, notice);
     if (!chain) return;
     const freeze = await readFreezeFile(chainPaths(ctx));
@@ -2054,12 +2509,13 @@ export default function (pi: ExtensionAPI) {
       if (live) {
         listeningState = "listening";
         showListening(ctx);
-        startListener(ctx, listenerConfig(chainPaths(ctx), chain.config));
+        startListener(ctx, listenerConfig(chainPaths(ctx), chain));
       } else showPaused(ctx);
       if (offersResume) offerResume(ctx, chain.state, freeze);
       return;
     }
     registerChainReport(marker.items);
+    batchWatchdogMinutes = chain.config.watchdogMinutes;
     // The executor of the batch: a configured `direct` never needs the ping. A forced pi-subagents that is missing
     // here was already refused before the session opened, so this only reports a session reopened without it.
     if (chain.config.executor !== "direct") {
@@ -2082,6 +2538,11 @@ export default function (pi: ExtensionAPI) {
       leftoverSessionMarker = undefined;
       listeningState = "frozen";
       showState(ctx, listeningState);
+      // A quota freeze keeps its test call: after a thaw that failed here, one poll period from now (so a thaw that
+      // keeps failing does not loop); reopened in the process that froze it (/reload, /resume), at its planned time.
+      const quota = freeze.value.quota;
+      if (quota && thawed) scheduleQuotaWake(ctx, minutesFromNow(chain.config.retry.quotaPollMinutes));
+      else if (quota && freeze.value.pid === process.pid) scheduleQuotaWake(ctx, quota.wakeAt);
       if (offersResume) offerResume(ctx, chain.state, freeze);
       return;
     }
@@ -2103,8 +2564,11 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    sessionGeneration++;
     stopListener();
     clearResumeOffer();
+    clearQuotaWake();
+    if (runWatchdog) await unwatchRun(chainPaths(ctx));
     if (!ctx.isProjectTrusted()) return;
     // A new session is the chain's own next batch (or the operator leaving): the lock stays with this process, which
     // takes it again at the next step. A frozen chain keeps it until Pi quits, also across the switch of its thaw and
@@ -2121,16 +2585,74 @@ export default function (pi: ExtensionAPI) {
       applyEvent({ type: "run_started" });
       showState(ctx, listeningState);
     }
+    // Each low-level run (one of Pi's retries too) starts without the error response of an earlier one.
+    lastErrorResponse = undefined;
+    if (marker?.kind === "batch" && chainActive && batchWatchdogMinutes !== undefined) watchRun(ctx, batchWatchdogMinutes);
   });
+
+  // Progress of a watched batch run (see `watchRun`): the model streams, turns and messages end, tools run, Pi compacts.
+  const runProgress = () => runWatchdog?.progress();
+  pi.on("message_update", runProgress);
+  pi.on("message_end", runProgress);
+  pi.on("turn_start", runProgress);
+  pi.on("turn_end", runProgress);
+  pi.on("tool_execution_update", runProgress);
+  pi.on("session_before_compact", runProgress);
+  pi.on("session_compact", runProgress);
+  pi.on("tool_execution_start", (event) => runWatchdog?.toolStarted(event.toolCallId, event.toolName));
+  pi.on("tool_execution_end", (event) => runWatchdog?.toolEnded(event.toolCallId));
+
+  // The error a run ends on, and the provider's error response before it: read when the batch run settles.
+  pi.on("after_provider_response", (event) => {
+    if (marker?.kind !== "batch") return;
+    lastErrorResponse = event.status >= 400 ? { status: event.status, headers: event.headers } : undefined;
+  });
+  pi.on("agent_end", (event) => {
+    if (marker?.kind !== "batch") return;
+    const last = [...event.messages].reverse().find((message) => message.role === "assistant");
+    const error = last?.role === "assistant" && last.stopReason === "error" ? (last.errorMessage ?? "unknown error") : undefined;
+    lastRunError = error === undefined ? undefined : { message: error, ...(lastErrorResponse ? { response: lastErrorResponse } : {}) };
+  });
+
+  /**
+   * Why the settled run cannot go on: the reviewer's block reported by `chain_report`, or the run's own error when it
+   * is a quota block or an unrecoverable error. Undefined for any other ending.
+   */
+  const runBlock = (): RunBlock | undefined => {
+    if (blockedReview) return blockedReview;
+    if (!lastRunError) return undefined;
+    const error = classifyError(lastRunError.message, lastRunError.response, now());
+    return error.kind === "other" ? undefined : { cause: lastRunError.message, error };
+  };
 
   pi.on("agent_settled", async (event, ctx) => {
     if (marker?.kind !== "batch") return;
+    const paths = chainPaths(ctx);
+    if (runWatchdog) await unwatchRun(paths);
+    // Taken now, so a later run starts clean whatever happens below.
+    const block = runBlock();
+    const blockedInReview = blockedReview !== undefined;
+    const otherError = block === undefined ? lastRunError?.message : undefined;
+    const hung = hungRun;
+    blockedReview = undefined;
+    lastRunError = undefined;
+    hungRun = undefined;
     if (!settledRunGoesOn(chainView())) {
       // A freeze being written: the batch is left as it is, for the thaw (or as after Escape, if the freeze fails).
       if (freezing) settledDuringFreeze = true;
       return;
     }
-    if (event.aborted) {
+    await recordSessionCost(ctx, paths);
+    const quotaLoop = block?.error.kind === "quota" ? quotaLoopReason(quotaThawsWithoutReport, block.cause) : undefined;
+    if (block?.error.kind === "quota" && quotaLoop === undefined) {
+      await freezeForQuota(ctx, marker.items, { ...block, error: block.error }, blockedInReview ? "verifying" : "working");
+      return;
+    }
+    if (block?.error.kind === "unrecoverable") {
+      await stopOnUnrecoverable(ctx, marker.items, block.cause);
+      return;
+    }
+    if (event.aborted && hung === undefined && quotaLoop === undefined) {
       // The chain stays active and keeps its lock: writing to the agent continues the batch (agent_start).
       applyEvent({ type: "stop" });
       showPaused(ctx);
@@ -2141,18 +2663,21 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const ids = marker.items;
+    // A hung run counts as a crash, and so does a quota block that keeps coming back: the unreported items are
+    // failed attempts, retried like any other.
+    const reason = quotaLoop ?? hung ?? (otherError ? `${MISSING_REPORT_REASON} (the run ended on an error: ${otherError})` : MISSING_REPORT_REASON);
     let stopRequested: boolean;
     try {
-      const paths = chainPaths(ctx);
       const chain = await loadOrThrow(paths);
-      const closing = closeBatch(chain.state, ids, MISSING_REPORT_REASON, now());
+      const closing = closeBatch(chain.state, ids, reason, now());
+      const closed = scheduleRetries(closing.state, closing.closed, chain.config.retry, now());
       // Saved before the state is written: if saving fails the items stay in_progress and the chain stops.
-      const { state, saved } = await saveFailedChanges(ctx, paths, chain, closing.state, closing.closed);
+      const { state, saved } = await saveFailedChanges(ctx, paths, chain, closed, closing.closed);
       if (closing.closed.length > 0) {
         await persist(paths, chain, state);
         report(ctx, {
           level: "warning",
-          message: `${closing.closed.join(", ")} closed as failed attempt(s): ${MISSING_REPORT_REASON}${savedNote(saved)}`,
+          message: `${closing.closed.join(", ")} closed as failed attempt(s): ${reason}${savedNote(saved)}. ${retrySummary(state, closing.closed)}.`,
         });
       }
       // The kickoff never reached this session: the chain stopped there, an operator prompt must not resume it.

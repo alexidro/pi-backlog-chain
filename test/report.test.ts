@@ -13,6 +13,9 @@ import {
   isLiveBatchSession,
   kickoffFailedReason,
   leftoverReason,
+  markUnrecoverable,
+  UNRECOVERABLE_REASON,
+  unrecoverableReason,
   FROZEN_REPORT_ERROR,
   reportGate,
   reportResultText,
@@ -432,6 +435,35 @@ describe("closeLeftovers", () => {
     const state = stateWith({ A: "done" });
 
     expect(closeLeftovers(state, undefined, NOW)).toEqual({ state, closed: [] });
+  });
+
+  it("charges no attempt to an item the chain stopped on for an unrecoverable error, and retries it at once", () => {
+    const stopped = markUnrecoverable(inProgress(["A", "B"], 1), ["A"], "invalid x-api-key", T0);
+    const result = closeLeftovers(stopped, undefined, NOW);
+
+    const reason = "stopped by an unrecoverable error: invalid x-api-key";
+    expect(result.closed).toEqual([
+      { id: "A", reason: `${reason}; retried without counting an attempt` },
+      { id: "B", reason: INTERRUPTED_REASON },
+    ]);
+    expect(result.state.items.A).toEqual({ status: "failed", reason, attempts: 1, updatedAt: NOW, retryAt: NOW });
+    expect(result.state.items.B).toMatchObject({ status: "failed", attempts: 2 });
+  });
+});
+
+describe("markUnrecoverable", () => {
+  it("records the cause on the in_progress items only, without an attempt", () => {
+    const state = setItemState(inProgress(["A"], 1), "B", { status: "done", attempts: 1, updatedAt: T0 });
+    const next = markUnrecoverable(state, ["A", "B"], "Your credit balance is too low", NOW);
+
+    expect(next.items.A).toEqual({
+      status: "in_progress",
+      attempts: 1,
+      updatedAt: NOW,
+      reason: unrecoverableReason("Your credit balance is too low"),
+    });
+    expect(next.items.B).toBe(state.items.B);
+    expect(unrecoverableReason("x")).toBe(`${UNRECOVERABLE_REASON}: x`);
   });
 });
 

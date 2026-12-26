@@ -4,6 +4,7 @@ import { isValidId } from "./item.ts";
 import type { ListeningState } from "./listening.ts";
 import type { SessionMarker } from "./marker.ts";
 import { currentBatch } from "./report.ts";
+import { WAKE_SOURCES, displayTime, type WakeSource } from "./retry.ts";
 import { parseState, type ChainState, type ItemState } from "./state.ts";
 
 const chainDir = (paths: ChainPaths) => join(paths.root, paths.configDir, "chain");
@@ -25,6 +26,11 @@ export const STOP_COMMAND = "/backlog-chain-stop";
 export const FREEZE_COMMAND = "/backlog-chain-freeze";
 export const THAW_COMMAND = "/backlog-chain-thaw";
 export const NOTE_COMMAND = "/backlog-chain-note";
+/**
+ * Argument of `/backlog-chain-start` when the optional launcher relaunches Pi: the stop flag is kept, the chain caps
+ * are not reset and a pending quota wait is resumed.
+ */
+export const RELAUNCH_ARGUMENT = "--relaunch";
 
 /**
  * Where the work was when it was frozen: an agent run (`working`), a `chain_report` verifying an item (`verifying`),
@@ -63,6 +69,24 @@ export interface FreezeRecord {
    * resumes the chain only when it finds its own process here, so reopening it by hand (`/resume`) is not a thaw.
    */
   readonly thawRequestedBy?: number;
+  /** Present when a quota block froze the chain by itself (RTY-01): the chain thaws itself after a test call. */
+  readonly quota?: QuotaFreeze;
+}
+
+/** What an automatic quota freeze records: why, and when the test call before the thaw is made. */
+export interface QuotaFreeze {
+  /** The error text of the block. */
+  readonly cause: string;
+  /** ISO timestamp of the next test call. */
+  readonly wakeAt: string;
+  readonly source: WakeSource;
+  /** The model that was blocked when it is not the session's (the final reviewer's `review.model`). */
+  readonly model?: string;
+  /**
+   * How many quota thaws this batch already had without any report since: see
+   * `MAX_QUOTA_THAWS_WITHOUT_REPORT`. Absent means none.
+   */
+  readonly thaws?: number;
 }
 
 /** Content of the stop flag. */
@@ -119,6 +143,19 @@ function frozenNoteErrors(value: unknown, index: number): string[] {
 const listErrors = (value: unknown, name: string, check: (entry: unknown, index: number) => string[]): string[] =>
   Array.isArray(value) ? value.flatMap(check) : [`${name} must be an array`];
 
+function quotaFreezeErrors(value: unknown): string[] {
+  if (!isRecord(value)) return ["quota must be an object"];
+  const errors: string[] = [];
+  if (!isText(value.cause)) errors.push("quota.cause must be a non-empty string");
+  if (!isTimestamp(value.wakeAt)) errors.push("quota.wakeAt must be an ISO timestamp");
+  if (!(WAKE_SOURCES as readonly unknown[]).includes(value.source)) errors.push(`quota.source must be one of ${WAKE_SOURCES.join(", ")}`);
+  if (value.model !== undefined && !isText(value.model)) errors.push("quota.model must be a non-empty string");
+  if (value.thaws !== undefined && !(Number.isInteger(value.thaws) && (value.thaws as number) >= 0)) {
+    errors.push("quota.thaws must be a non-negative integer");
+  }
+  return errors;
+}
+
 /** Validates the text of the freeze file. */
 export function parseFreeze(text: string): Parsed<FreezeRecord> {
   const json = parseJson(text);
@@ -135,6 +172,7 @@ export function parseFreeze(text: string): Parsed<FreezeRecord> {
   if (!isPid(raw.pid)) errors.push("pid must be a positive integer");
   errors.push(...listErrors(raw.notes, "notes", frozenNoteErrors));
   if (raw.thawRequestedBy !== undefined && !isPid(raw.thawRequestedBy)) errors.push("thawRequestedBy must be a positive integer");
+  if (raw.quota !== undefined) errors.push(...quotaFreezeErrors(raw.quota));
   return errors.length > 0 ? { ok: false, errors } : { ok: true, value: raw as unknown as FreezeRecord };
 }
 
@@ -224,6 +262,23 @@ export function withoutThawRequest(record: FreezeRecord): FreezeRecord {
   return rest;
 }
 
+/**
+ * True when the freeze file, read again just before a quota test call writes its next wake-up, still holds the same
+ * quota wait: the same frozen session, still waiting for its quota and with no thaw on the way. A thaw, a give-up or a
+ * new freeze meanwhile must not be overwritten with the record read before the call.
+ */
+export function isSameQuotaWait(freeze: ControlFile<FreezeRecord>, sessionId: string): freeze is {
+  readonly kind: "present";
+  readonly value: FreezeRecord & { readonly quota: QuotaFreeze };
+} {
+  return (
+    freeze.kind === "present" &&
+    freeze.value.sessionId === sessionId &&
+    freeze.value.quota !== undefined &&
+    freeze.value.thawRequestedBy === undefined
+  );
+}
+
 /** True when the session that starts is the one `/backlog-chain-thaw` reopened in this process. */
 export function isThawOf(record: FreezeRecord, sessionFile: string | undefined, pid: number): boolean {
   return sessionFile !== undefined && record.sessionFile === sessionFile && record.thawRequestedBy === pid;
@@ -242,7 +297,10 @@ const PHASE_TEXT: Readonly<Record<FreezePhase, string>> = {
 
 /** The first message of a thawed session: it restarts the work, with the notes given while it was frozen. */
 export function thawResumeMessage(record: FreezeRecord, open: readonly string[]): string {
-  const lines = [`The operator thawed this chain session: it was frozen with ${FREEZE_COMMAND} ${PHASE_TEXT[record.phase]}.`, ""];
+  const how = record.quota
+    ? `The chain thawed this session by itself: a quota block froze it ${PHASE_TEXT[record.phase]} (${record.quota.cause}), and a test call now succeeds.`
+    : `The operator thawed this chain session: it was frozen with ${FREEZE_COMMAND} ${PHASE_TEXT[record.phase]}.`;
+  const lines = [how, ""];
   if (open.length === 0) {
     lines.push(
       "Every item of this batch was recorded while the chain was frozen: end your turn now with a short summary, without further changes. The chain then goes on with the next batch.",
@@ -347,10 +405,14 @@ export type StepControl =
   /** The step is refused with the message; `pause` pauses the chain of this process. */
   | { readonly kind: "refuse"; readonly message: string; readonly pause: boolean }
   /** A control file is malformed: the chain stops with the message. */
-  | { readonly kind: "stop_chain"; readonly message: string };
+  | { readonly kind: "stop_chain"; readonly message: string }
+  /** A relaunch found the chain frozen by a quota block: it waits for the test call, then thaws the chain. */
+  | { readonly kind: "quota_wait"; readonly quota: QuotaFreeze };
 
 export interface StepControlInput {
   readonly command: string;
+  /** `/backlog-chain-start --relaunch`: the optional launcher relaunched Pi (see `RELAUNCH_ARGUMENT`). */
+  readonly relaunch: boolean;
   /** The chain dispatched `/backlog-chain-next` itself (a wake-up, the next step after a batch). */
   readonly dispatchedByChain: boolean;
   /** The chain's state in this process, after a removed freeze file is taken into account (`freeze_removed`). */
@@ -366,10 +428,11 @@ export interface StepControlInput {
  * frozen chain refuses every step (its items must not be closed as interrupted); a stop flag refuses
  * `/backlog-chain-next`, and `/backlog-chain-start` removes it; a malformed freeze or stop file stops the chain. A
  * refused step the chain dispatched itself pauses the chain, except a listening one refused by a freeze, which keeps
- * listening and tries again at the next wake-up, and a frozen or freezing one, which stays as it is.
+ * listening and tries again at the next wake-up, and a frozen or freezing one, which stays as it is. A relaunch by the
+ * launcher keeps the stop flag (the operator stopped the chain) and resumes the wait of a quota freeze.
  */
 export function stepControl(input: StepControlInput, paths: ChainPaths): StepControl {
-  const { command, dispatchedByChain, state, freezing, freeze, stop } = input;
+  const { command, relaunch, dispatchedByChain, state, freezing, freeze, stop } = input;
   const refuse = (message: string, keepsListening: boolean): StepControl => {
     if (keepsListening && state === "listening") return { kind: "refuse", message: `${message}; still listening`, pause: false };
     return { kind: "refuse", message, pause: dispatchedByChain && !freezing && state !== "frozen" };
@@ -377,12 +440,16 @@ export function stepControl(input: StepControlInput, paths: ChainPaths): StepCon
   if (freezing) return refuse(`${command} refused: the chain is being frozen; run ${THAW_COMMAND} to resume it`, false);
   if (freeze.kind === "invalid") return { kind: "stop_chain", message: invalidFreezeMessage(paths, freeze.errors) };
   if (freeze.kind === "present") {
+    if (relaunch && freeze.value.quota) return { kind: "quota_wait", quota: freeze.value.quota };
     return refuse(`${command} refused: the chain is frozen; run ${THAW_COMMAND} to resume the frozen session`, true);
   }
   if (stop.kind === "absent") return { kind: "run", removeStopFlag: false };
-  if (command === START_COMMAND) return { kind: "run", removeStopFlag: true };
+  if (command === START_COMMAND && !relaunch) return { kind: "run", removeStopFlag: true };
   if (stop.kind === "invalid") {
     return { kind: "stop_chain", message: `invalid ${stopFileName(paths)} (${stop.errors.join("; ")}); ${START_COMMAND} removes it` };
+  }
+  if (relaunch) {
+    return refuse(`The launcher relaunched Pi, but the chain was stopped with ${STOP_COMMAND}: run ${START_COMMAND} to start it again`, false);
   }
   if (!dispatchedByChain) {
     return refuse(`${command} refused: the chain was stopped with ${STOP_COMMAND}; run ${START_COMMAND} to start it again`, false);
@@ -495,8 +562,12 @@ export function resumeOffer(state: ChainState, freeze: ControlFile<FreezeRecord>
   if (freeze.kind === "present") {
     const open = openItems(state, freeze.value.items.map((entry) => entry.id));
     const items = open.length > 0 ? `${open.join(", ")} in progress` : "no item left open";
+    const quota = freeze.value.quota;
+    const frozen = quota
+      ? `frozen by a quota block (${items}; ${quota.cause}). Its next test call was planned for ${displayTime(quota.wakeAt)}`
+      : `frozen (${items})`;
     return {
-      message: `The backlog chain is frozen (${items}). Press Enter to run ${THAW_COMMAND} and resume the frozen session.`,
+      message: `The backlog chain is ${frozen}. Press Enter to run ${THAW_COMMAND} and resume the frozen session.`,
       level: "warning",
       command: THAW_COMMAND,
     };

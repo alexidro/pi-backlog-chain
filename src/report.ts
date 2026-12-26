@@ -26,6 +26,25 @@ export const INTERRUPTED_REASON = "interrupted: the chain stopped before the ite
 export const KICKOFF_FAILED_REASON = "could not send the kickoff";
 
 export const kickoffFailedReason = (message: string): string => `${KICKOFF_FAILED_REASON}: ${message}`;
+/**
+ * Start of the reason stored on the `in_progress` items of a batch whose run ended on an unrecoverable error
+ * (credentials, billing): the chain stopped on them and no attempt was counted.
+ */
+export const UNRECOVERABLE_REASON = "stopped by an unrecoverable error";
+
+export const unrecoverableReason = (cause: string): string => `${UNRECOVERABLE_REASON}: ${cause}`;
+
+/** Records on the given `in_progress` items the unrecoverable error that stopped the chain; attempts stay as they are. */
+export function markUnrecoverable(state: ChainState, ids: readonly string[], cause: string, now: string): ChainState {
+  return ids.reduce((next, id) => {
+    const entry = next.items[id];
+    if (entry?.status !== "in_progress") return next;
+    return setItemState(next, id, { ...entry, reason: unrecoverableReason(cause), updatedAt: now });
+  }, state);
+}
+
+const stoppedByUnrecoverable = (entry: ItemState | undefined): boolean =>
+  entry?.status === "in_progress" && (entry.reason?.startsWith(UNRECOVERABLE_REASON) ?? false);
 
 /**
  * True when every item of a session's batch was closed because its kickoff could not be sent: the session never
@@ -281,7 +300,11 @@ export interface ClosedLeftover {
   readonly reason: string;
 }
 
-/** Closes every item still `in_progress` as a failed attempt, each with its `leftoverReason`. */
+/**
+ * Closes every item still `in_progress` as a failed attempt, each with its `leftoverReason`. An item the chain stopped
+ * on for an unrecoverable error (see `markUnrecoverable`) is not charged an attempt: it is closed as `failed` with its
+ * reason and a retry time of `now`, so the next selection takes it again at once.
+ */
 export function closeLeftovers(
   state: ChainState,
   marker: SessionMarker | undefined,
@@ -289,6 +312,12 @@ export function closeLeftovers(
 ): { readonly state: ChainState; readonly closed: readonly ClosedLeftover[] } {
   return currentBatch(state).reduce(
     (result, id) => {
+      const entry = result.state.items[id] as ItemState;
+      if (stoppedByUnrecoverable(entry)) {
+        const reason = entry.reason as string;
+        const retried = setItemState(result.state, id, { status: "failed", reason, attempts: entry.attempts, updatedAt: now, retryAt: now });
+        return { state: retried, closed: [...result.closed, { id, reason: `${reason}; retried without counting an attempt` }] };
+      }
       const reason = leftoverReason(marker, id);
       return { state: closeBatch(result.state, [id], reason, now).state, closed: [...result.closed, { id, reason }] };
     },

@@ -1,15 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { renderBacklog } from "../src/backlog.ts";
 import type { Item } from "../src/item.ts";
-import { EMPTY_STATE, type ChainState } from "../src/state.ts";
+import { EMPTY_STATE, setItemState, type ChainState } from "../src/state.ts";
 import { computeStatuses, type InvalidItem } from "../src/status.ts";
 import { item, stateWith } from "./helpers.ts";
+
+const NOW = "2026-12-11T20:00:00.000Z";
 
 const render = (items: Item[], state: ChainState = EMPTY_STATE, invalid: InvalidItem[] = [], paths = {}) =>
   renderBacklog({
     items,
     invalid,
-    statuses: computeStatuses(items, invalid, state),
+    statuses: computeStatuses(items, invalid, state, NOW),
     backlogPath: "backlog.md",
     specsDir: "docs/specs",
     ...paths,
@@ -56,5 +58,21 @@ describe("renderBacklog", () => {
   it("links specs relative to the backlog location", () => {
     const text = render([item("A")], EMPTY_STATE, [], { backlogPath: "docs/backlog.md", specsDir: "docs/specs" });
     expect(text).toContain("[A](specs/A.md)");
+  });
+
+  it("lists a failed item waiting for its retry as an open item, not under the operator's", () => {
+    const state = setItemState(EMPTY_STATE, "A", {
+      status: "failed",
+      reason: "tests failed",
+      attempts: 1,
+      updatedAt: NOW,
+      retryAt: "2026-12-11T20:05:00.000Z",
+    });
+    const text = render([item("A")], state);
+
+    expect(text).toContain("## Needs the operator\n\nNothing.");
+    expect(text).toContain(
+      "| [A](docs/specs/A.md) | retry pending | 3 | M | general | pipeline | — | retry after 2026-12-11 20:05 UTC (attempt 1 failed: tests failed) |",
+    );
   });
 });

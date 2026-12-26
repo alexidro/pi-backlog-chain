@@ -21,6 +21,8 @@ import {
 import { EMPTY_STATE, serializeState } from "../src/state.ts";
 import { item, memoryFs, stateWith } from "./helpers.ts";
 
+const NOW = "2026-12-11T20:00:00.000Z";
+
 const paths = { root: "/project", configDir: ".pi" };
 const CONFIG = "/project/.pi/chain.json";
 const STATE = "/project/.pi/chain/state.json";
@@ -321,7 +323,7 @@ describe("regenerateBacklog", () => {
     };
     const chain = await loaded(files);
     const { fs, files: written } = memoryFs(files);
-    await regenerateBacklog(fs, paths, chain);
+    await regenerateBacklog(fs, paths, chain, NOW);
 
     const text = written.get("/project/docs/backlog.md") ?? "";
     expect(text).toContain("| [A](items/A.md) | ready |");
@@ -336,7 +338,7 @@ describe("regenerateBacklog", () => {
     };
     const chain = await loaded(files);
     const { fs, files: written } = memoryFs(files);
-    await regenerateBacklog(fs, paths, chain);
+    await regenerateBacklog(fs, paths, chain, NOW);
 
     expect(written.get("/project/docs/backlog.md")).toContain("| [A](items/A.md) | ready |");
   });
@@ -345,7 +347,7 @@ describe("regenerateBacklog", () => {
 describe("prepareChain", () => {
   it("regenerates the backlog and returns the chain", async () => {
     const { fs, files } = memoryFs(initialized({ "/project/docs/specs/A.md": spec("size: S") }));
-    const result = await prepareChain(fs, paths);
+    const result = await prepareChain(fs, paths, NOW);
 
     expect(result.notices).toEqual([]);
     expect(result.chain?.items).toEqual([item("A", { size: "S" })]);
@@ -359,7 +361,7 @@ describe("prepareChain", () => {
         "/project/docs/specs/B.md": spec("mode: fast"),
       }),
     );
-    const result = await prepareChain(fs, paths);
+    const result = await prepareChain(fs, paths, NOW);
 
     expect(result.notices).toEqual([{ level: "warning", message: "2 invalid spec(s): A, B (see backlog.md)" }]);
     expect(result.chain).toBeDefined();
@@ -369,7 +371,7 @@ describe("prepareChain", () => {
   it("does not start or write anything in a project that is not initialized", async () => {
     const { fs, ops } = memoryFs({ "/project/docs/specs/A.md": spec("size: S") });
 
-    expect(await prepareChain(fs, paths)).toEqual({
+    expect(await prepareChain(fs, paths, NOW)).toEqual({
       notices: [{ level: "error", message: `Chain not started: ${NOT_INITIALIZED_MESSAGE}` }],
     });
     expect(ops).toEqual([]);
@@ -378,7 +380,7 @@ describe("prepareChain", () => {
   it("does not start or write anything on a config error", async () => {
     const { fs, ops } = memoryFs({ [CONFIG]: "[]" });
 
-    expect(await prepareChain(fs, paths)).toEqual({
+    expect(await prepareChain(fs, paths, NOW)).toEqual({
       notices: [{ level: "error", message: "Chain not started: invalid .pi/chain.json: config must be a JSON object" }],
     });
     expect(ops).toEqual([]);
@@ -386,7 +388,7 @@ describe("prepareChain", () => {
 
   it("does not start or write anything on an invalid state", async () => {
     const { fs, ops } = memoryFs(initialized({ [STATE]: "null" }));
-    const result = await prepareChain(fs, paths);
+    const result = await prepareChain(fs, paths, NOW);
 
     expect(result.chain).toBeUndefined();
     expect(result.notices).toEqual([
@@ -401,7 +403,7 @@ describe("prepareChain", () => {
 
   it("reports filesystem errors instead of throwing", async () => {
     const { fs } = memoryFs(initialized(), { write: "/project/.backlog.md.tmp" });
-    const result = await prepareChain(fs, paths);
+    const result = await prepareChain(fs, paths, NOW);
 
     expect(result).toEqual({
       notices: [

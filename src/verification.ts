@@ -1,5 +1,6 @@
 import type { Executor, ReviewConfig } from "./config.ts";
 import { renderTemplate } from "./executor.ts";
+import { classifyError, type ErrorClass } from "./retry.ts";
 import {
   checkRepository,
   commitMessage,
@@ -37,10 +38,15 @@ export function truncateStart(text: string, max: number): string {
   return `[... ${text.length - max} earlier characters truncated ...]\n${text.slice(text.length - max)}`;
 }
 
-/** Arguments of the final reviewer: `pi -p --no-session --tools read,grep,find,ls [--model M] [--thinking T] @<prompt>`. */
+/**
+ * Arguments of the final reviewer: `pi --mode json --no-session --tools read,grep,find,ls [--model M] [--thinking T]
+ * @<prompt>`. JSON mode runs the prompt once like `-p`, and its events carry the usage of each response, so the
+ * reviewer's cost counts for the chain caps (see `parseReviewerEvents`).
+ */
 export function reviewerArgs(review: ReviewConfig, promptFile: string): string[] {
   return [
-    "-p",
+    "--mode",
+    "json",
     "--no-session",
     "--tools",
     REVIEWER_TOOLS,
@@ -150,14 +156,124 @@ export interface ReviewerRun {
   readonly stderr: string;
 }
 
-/** The verdict of a reviewer run: a killed or failing process is a rejection. */
+/** The usage of one reviewer response, as Pi's JSON events give it; the extension records it with `pi.appendUsage`. */
+export interface ReviewerUsage {
+  readonly provider: string;
+  readonly model: string;
+  readonly usage: { readonly cost: { readonly total: number } };
+}
+
+/** What the reviewer's JSON event stream says: its final answer, the error it stopped on, and the usage of each response. */
+export interface ReviewerEvents {
+  /** The text of the last assistant message. */
+  readonly answer: string;
+  /** The error message of the last assistant message, when it stopped with an error. */
+  readonly error?: string;
+  readonly usages: readonly ReviewerUsage[];
+}
+
+interface AssistantEventMessage {
+  readonly role: "assistant";
+  readonly content?: unknown;
+  readonly provider?: unknown;
+  readonly model?: unknown;
+  readonly usage?: { readonly cost?: { readonly total?: unknown } };
+  readonly stopReason?: unknown;
+  readonly errorMessage?: unknown;
+}
+
+const assistantOf = (line: string): AssistantEventMessage | undefined => {
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof event !== "object" || event === null) return undefined;
+  const { type, message } = event as { type?: unknown; message?: { role?: unknown } };
+  return type === "message_end" && message?.role === "assistant" ? (message as AssistantEventMessage) : undefined;
+};
+
+const textOf = (content: unknown): string =>
+  Array.isArray(content)
+    ? content
+        .filter((block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string")
+        .map((block) => block.text)
+        .join("\n")
+    : typeof content === "string"
+      ? content
+      : "";
+
+/** Reads the JSONL events of `pi --mode json`: each assistant `message_end`, the last of which holds the answer. */
+export function parseReviewerEvents(stdout: string): ReviewerEvents {
+  const messages = stdout.split("\n").flatMap((line) => {
+    const message = assistantOf(line.replace(/\r$/, ""));
+    return message ? [message] : [];
+  });
+  const usages = messages.flatMap((message): ReviewerUsage[] => {
+    const total = message.usage?.cost?.total;
+    if (typeof message.provider !== "string" || typeof message.model !== "string" || typeof total !== "number") return [];
+    return [{ provider: message.provider, model: message.model, usage: message.usage as ReviewerUsage["usage"] }];
+  });
+  const last = messages.at(-1);
+  if (!last) return { answer: "", usages };
+  const answer = textOf(last.content);
+  if (last.stopReason !== "error") return { answer, usages };
+  const error = typeof last.errorMessage === "string" && last.errorMessage.trim() !== "" ? last.errorMessage : "unknown error";
+  return { answer, error, usages };
+}
+
+/** True when stdout holds at least one JSON event: the reviewer's session started. */
+const hasEvents = (stdout: string): boolean =>
+  stdout.split("\n").some((line) => {
+    try {
+      const event: unknown = JSON.parse(line);
+      return typeof event === "object" && event !== null && typeof (event as { type?: unknown }).type === "string";
+    } catch {
+      return false;
+    }
+  });
+
+/**
+ * The account error that kept the reviewer from answering: the error of its last response, or its stderr when it
+ * failed before its session started (such as "No API key found"). Its stdout is never read here: in JSON mode it holds
+ * the prompt, the diff and the files the reviewer read, whose text says nothing about the account.
+ */
+function reviewerAccountError(run: ReviewerRun, events: ReviewerEvents): string | undefined {
+  if (events.error !== undefined) return events.error;
+  if (run.code === 0 || hasEvents(run.stdout)) return undefined;
+  const stderr = truncateStart(run.stderr.trim(), 500);
+  return stderr === "" ? undefined : stderr;
+}
+
+/** The verdict of a reviewer run: a killed process, an error or a failing exit is a rejection. */
 export function reviewerVerdict(run: ReviewerRun): Verdict {
   if (run.killed) return rejected("the final reviewer was stopped before answering (timeout or abort)");
+  const events = parseReviewerEvents(run.stdout);
+  if (events.error !== undefined) return rejected(`the final reviewer stopped with an error: ${truncateStart(events.error, 500)}`);
   if (run.code !== 0) {
-    const detail = truncateStart(run.stderr.trim() || run.stdout.trim(), 500) || "no output";
+    const detail = truncateStart(run.stderr.trim() || events.answer.trim(), 500) || "no output";
     return rejected(`the final reviewer exited with code ${run.code}: ${detail}`);
   }
-  return parseVerdict(run.stdout);
+  return parseVerdict(events.answer);
+}
+
+/** A reviewer that could not run because of a quota block or an unrecoverable error: no verdict, no attempt counted. */
+export interface ReviewerBlock {
+  readonly cause: string;
+  readonly error: Exclude<ErrorClass, { kind: "other" }>;
+}
+
+/**
+ * The quota block or unrecoverable error (credentials, billing) that kept the reviewer from answering, if any: the
+ * chain then freezes or stops instead of rejecting the item. Any other failure is a rejection (`reviewerVerdict`).
+ */
+export function reviewerBlock(run: ReviewerRun, now: string): ReviewerBlock | undefined {
+  if (run.killed) return undefined;
+  const cause = reviewerAccountError(run, parseReviewerEvents(run.stdout));
+  if (cause === undefined) return undefined;
+  const error = classifyError(cause, undefined, now);
+  return error.kind === "other" ? undefined : { cause, error };
 }
 
 export interface ReviewPolicy {

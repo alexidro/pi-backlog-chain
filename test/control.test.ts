@@ -9,6 +9,7 @@ import {
   freezeRefusal,
   invalidFreezeMessage,
   isFrozenSession,
+  isSameQuotaWait,
   isSessionFilePath,
   isThawOf,
   noteDelivery,
@@ -44,6 +45,7 @@ import {
   type ChainView,
   type ControlFile,
   type FreezeRecord,
+  type QuotaFreeze,
   type StepControlInput,
   type StopFlag,
   type ThawView,
@@ -66,6 +68,7 @@ const record = (overrides: Partial<FreezeRecord> = {}): FreezeRecord => ({
 });
 
 const flag: StopFlag = { version: 1, requestedAt: T1, pid: 4242 };
+const quota: QuotaFreeze = { cause: "429 rate_limit_error", wakeAt: "2026-12-11T20:30:00.000Z", source: "poll" };
 
 describe("control file paths", () => {
   it("keeps the freeze file, the stop flag and the notes under <configDir>/chain/", () => {
@@ -152,6 +155,24 @@ describe("parseFreeze", () => {
         errors: ["sessionFile must be an absolute path to a .jsonl file"],
       });
     }
+  });
+
+  it("accepts the quota of an automatic freeze and lists what is wrong in one", () => {
+    const frozen = record({ quota: { ...quota, model: "anthropic/claude-sonnet-4-5" } });
+    expect(parseFreeze(serializeFreeze(frozen))).toEqual({ ok: true, value: frozen });
+
+    const raw = { ...record(), quota: { cause: "", wakeAt: "later", source: "guess", model: 3, thaws: -1 } };
+    expect(parseFreeze(JSON.stringify(raw))).toEqual({
+      ok: false,
+      errors: [
+        "quota.cause must be a non-empty string",
+        "quota.wakeAt must be an ISO timestamp",
+        "quota.source must be one of error, weekly, poll",
+        "quota.model must be a non-empty string",
+        "quota.thaws must be a non-negative integer",
+      ],
+    });
+    expect(parseFreeze(JSON.stringify({ ...record(), quota: "soon" }))).toEqual({ ok: false, errors: ["quota must be an object"] });
   });
 
   it("rejects items and notes that are not arrays", () => {
@@ -278,6 +299,22 @@ describe("freeze record", () => {
   });
 });
 
+describe("isSameQuotaWait", () => {
+  const present = (value: FreezeRecord): ControlFile<FreezeRecord> => ({ kind: "present", value });
+
+  it("is true while the same session still waits for its quota", () => {
+    expect(isSameQuotaWait(present(record({ quota })), "abc")).toBe(true);
+  });
+
+  it("is false once the chain was thawed, is being thawed, was given up or was frozen again", () => {
+    expect(isSameQuotaWait({ kind: "absent" }, "abc")).toBe(false);
+    expect(isSameQuotaWait({ kind: "invalid", errors: ["bad"] }, "abc")).toBe(false);
+    expect(isSameQuotaWait(present(withThawRequest(record({ quota }), 99)), "abc")).toBe(false);
+    expect(isSameQuotaWait(present(record()), "abc")).toBe(false);
+    expect(isSameQuotaWait(present(record({ quota, sessionId: "other" })), "abc")).toBe(false);
+  });
+});
+
 describe("isThawOf and isFrozenSession", () => {
   it("is a thaw only for the frozen session's file and the process that asked for it", () => {
     const requested = withThawRequest(record(), 77);
@@ -313,6 +350,13 @@ describe("thawResumeMessage", () => {
     expect(text).toContain("end your turn now");
     expect(text).toContain("next batch");
     expect(text).not.toContain("Still to report");
+  });
+
+  it("says the chain thawed itself after a quota block", () => {
+    const text = thawResumeMessage(record({ quota }), ["A-1"]);
+
+    expect(text).toContain("The chain thawed this session by itself: a quota block froze it while you were working (429 rate_limit_error)");
+    expect(text).toContain("Still to report: A-1.");
   });
 
   it("includes the notes given while frozen", () => {
@@ -435,6 +479,7 @@ describe("stepControl", () => {
   const stopFile: ControlFile<StopFlag> = { kind: "present", value: flag };
   const input = (overrides: Partial<StepControlInput> = {}): StepControlInput => ({
     command: "/backlog-chain-start",
+    relaunch: false,
     dispatchedByChain: false,
     state: "paused",
     freezing: false,
@@ -503,6 +548,23 @@ describe("stepControl", () => {
       message: "Chain stopped with /backlog-chain-stop: no new session is started. Run /backlog-chain-start to start it again",
       pause: true,
     });
+  });
+
+  it("keeps the stop flag on a relaunch by the launcher", () => {
+    expect(stepControl(input({ relaunch: true, stop: stopFile }), paths)).toEqual({
+      kind: "refuse",
+      message: "The launcher relaunched Pi, but the chain was stopped with /backlog-chain-stop: run /backlog-chain-start to start it again",
+      pause: false,
+    });
+    expect(stepControl(input({ relaunch: true }), paths)).toEqual({ kind: "run", removeStopFlag: false });
+  });
+
+  it("resumes the wait of a quota freeze on a relaunch, and refuses any other start while frozen", () => {
+    const quotaFrozen: ControlFile<FreezeRecord> = { kind: "present", value: record({ quota }) };
+
+    expect(stepControl(input({ relaunch: true, freeze: quotaFrozen }), paths)).toEqual({ kind: "quota_wait", quota });
+    expect(stepControl(input({ relaunch: true, freeze: frozenFile }), paths)).toMatchObject({ kind: "refuse" });
+    expect(stepControl(input({ freeze: quotaFrozen }), paths)).toMatchObject({ kind: "refuse" });
   });
 
   it("stops the chain on a malformed stop flag met by next", () => {
@@ -656,6 +718,13 @@ describe("resumeOffer", () => {
       level: "warning",
       command: "/backlog-chain-thaw",
     });
+  });
+
+  it("names the quota block and its planned test call", () => {
+    const offer = resumeOffer(stateWith({ "A-1": "in_progress" }), { kind: "present", value: record({ quota }) }, paths);
+    expect(offer?.message).toBe(
+      "The backlog chain is frozen by a quota block (A-1 in progress; 429 rate_limit_error). Its next test call was planned for 2026-12-11 20:30 UTC. Press Enter to run /backlog-chain-thaw and resume the frozen session.",
+    );
   });
 
   it("says no item is left open when the frozen batch was recorded", () => {

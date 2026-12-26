@@ -1,0 +1,234 @@
+#!/bin/sh
+# backlog-chain-launch: optional launcher of pi-backlog-chain for unattended runs.
+#
+# Usage: backlog-chain-launch [--no-tmux] [project-folder]
+#
+# Runs `pi "/backlog-chain-start"` in the project folder (default: the current one) and relaunches Pi every time it
+# exits, with `/backlog-chain-start --relaunch`: the chain resumes where it stopped, a stop flag and the chain caps are
+# kept, and a quota wait goes on. Before each relaunch it waits a few seconds, and Ctrl+C then stops the launcher; the
+# wait grows when Pi keeps exiting quickly, and the launcher gives up after several quick exits in a row.
+#
+# With tmux installed (and without --no-tmux) the loop runs in a tmux session named after the project, so Pi survives
+# a closed terminal or a dropped SSH connection: `tmux attach -t <name>` brings it back. Running the launcher again
+# attaches to that session instead of starting a second loop. The session runs the loop through `env PATH=...`, so it
+# finds the same pi as this shell with any tmux version. Without tmux the loop runs in this terminal.
+#
+# While a chain run is going, the extension writes .pi/chain/heartbeat. The launcher kills Pi when that file, written
+# by the Pi it started, says the run has made no progress for longer than watchdogMinutes plus a grace period. Idle,
+# listening, paused or frozen chains write no heartbeat and are never killed.
+#
+# Tuning, mostly for tests: BACKLOG_CHAIN_RELAUNCH_DELAYS (seconds, default "5 30 60 120 300"),
+# BACKLOG_CHAIN_FAST_EXIT_SECONDS (default 60), BACKLOG_CHAIN_MAX_FAST_EXITS (default 5),
+# BACKLOG_CHAIN_HEARTBEAT_CHECK_SECONDS (default 30).
+
+set -u
+
+PROGRAM=backlog-chain-launch
+START_MESSAGE=/backlog-chain-start
+RELAUNCH_MESSAGE="/backlog-chain-start --relaunch"
+DELAYS=${BACKLOG_CHAIN_RELAUNCH_DELAYS:-5 30 60 120 300}
+FAST_EXIT_SECONDS=${BACKLOG_CHAIN_FAST_EXIT_SECONDS:-60}
+MAX_FAST_EXITS=${BACKLOG_CHAIN_MAX_FAST_EXITS:-5}
+HEARTBEAT_CHECK_SECONDS=${BACKLOG_CHAIN_HEARTBEAT_CHECK_SECONDS:-30}
+# Seconds between the polite stop of a hung Pi and the forced one.
+KILL_GRACE_SECONDS=10
+
+say() {
+  printf '%s: %s\n' "$PROGRAM" "$*" >&2
+}
+
+usage() {
+  printf 'Usage: %s [--no-tmux] [project-folder]\n' "$PROGRAM"
+}
+
+# The launcher itself as an absolute path, so the tmux session can run it from anywhere.
+self_dir=$(cd "$(dirname "$0")" && pwd -P) || exit 2
+self="$self_dir/$(basename "$0")"
+
+use_tmux=1
+project=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --no-tmux) use_tmux=0 ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*)
+      say "unknown option $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "$project" ]; then
+        say "only one project folder can be given"
+        exit 2
+      fi
+      project=$1
+      ;;
+  esac
+  shift
+done
+
+[ -n "$project" ] || project=.
+if ! cd "$project" 2>/dev/null; then
+  say "cannot enter the project folder $project"
+  exit 2
+fi
+project=$(pwd -P)
+
+if [ ! -f "$project/.pi/chain.json" ]; then
+  say "$project is not initialized for the backlog chain: open pi there and run /backlog-chain-setup first"
+  exit 2
+fi
+if ! command -v pi >/dev/null 2>&1; then
+  say "pi is not on the PATH"
+  exit 127
+fi
+
+has_terminal() {
+  [ -t 0 ] && [ -t 1 ]
+}
+
+# One tmux session per project: the folder name plus a checksum of its full path.
+session_name() {
+  name=$(printf '%s' "$(basename "$project")" | tr -c 'A-Za-z0-9_-' '_')
+  sum=$(printf '%s' "$project" | cksum | cut -d ' ' -f 1)
+  printf 'backlog-chain-%s-%s' "$name" "$sum"
+}
+
+run_in_tmux() {
+  session=$(session_name)
+  if tmux has-session -t "=$session" 2>/dev/null; then
+    running=1
+  else
+    running=0
+  fi
+  if has_terminal && [ -z "${TMUX:-}" ]; then
+    [ "$running" -eq 1 ] && say "the launcher already runs in the tmux session $session: attaching to it"
+    # -A attaches to the session when it exists, so a project never gets a second loop.
+    exec tmux new-session -A -s "$session" -c "$project" env "PATH=$PATH" sh "$self" --no-tmux "$project"
+  fi
+  if [ "$running" -eq 0 ]; then
+    tmux new-session -d -s "$session" -c "$project" env "PATH=$PATH" sh "$self" --no-tmux "$project" || exit 1
+    say "started the launcher in the tmux session $session"
+  else
+    say "the launcher already runs in the tmux session $session"
+  fi
+  if [ -n "${TMUX:-}" ] && has_terminal; then
+    exec tmux switch-client -t "=$session"
+  fi
+  say "attach to it with: tmux attach -t $session"
+  exit 0
+}
+
+# Kills Pi when the heartbeat of the run it started (`token`) is stale; see the header.
+watch_heartbeat() {
+  token=$1
+  heartbeat="$project/.pi/chain/heartbeat"
+  while sleep "$HEARTBEAT_CHECK_SECONDS"; do
+    [ -f "$heartbeat" ] || continue
+    [ "$(sed -n 's/^launch=//p' "$heartbeat")" = "$token" ] || continue
+    stale_after=$(sed -n 's/^staleAfter=//p' "$heartbeat")
+    pid=$(sed -n 's/^pid=//p' "$heartbeat")
+    case "$stale_after:$pid" in
+      *[!0-9:]* | :* | *:) continue ;;
+    esac
+    # 0 or 1 would signal the launcher's own process group or init, never a Pi.
+    [ "$pid" -gt 1 ] || continue
+    [ "$(date +%s)" -gt "$stale_after" ] || continue
+    say "the chain run made no progress for too long (heartbeat stale): stopping Pi (PID $pid)"
+    rm -f "$heartbeat"
+    kill -TERM "$pid" 2>/dev/null
+    sleep "$KILL_GRACE_SECONDS"
+    kill -KILL "$pid" 2>/dev/null
+    return 0
+  done
+}
+
+# The terminal settings from before the first Pi (`stty -g`); empty when stdin is not a terminal.
+saved_terminal=
+
+# Puts the terminal back as it was before Pi. A Pi that is killed (SIGKILL, or by the heartbeat check) cannot do it
+# itself and leaves the terminal raw, without signals: Ctrl+C would then do nothing during the relaunch wait. The
+# escape sequences turn off what Pi's TUI may have turned on (bracketed paste, the keyboard protocols, color scheme
+# reports, mouse and focus reports) and show the cursor again; a terminal that never had them ignores them.
+restore_terminal() {
+  if [ -n "$saved_terminal" ] && [ -t 0 ]; then
+    stty "$saved_terminal" 2>/dev/null
+  fi
+  if [ -t 1 ]; then
+    printf '\033[?2004l\033[<u\033[>4;0m\033[?2031l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?25h\n'
+  fi
+}
+
+# The wait before the next relaunch: the first value of DELAYS after a normal exit or a first quick one, then the next
+# value for each further quick exit in a row; the last value repeats.
+relaunch_delay() {
+  index=$(($1 - 1))
+  delay=5
+  for value in $DELAYS; do
+    delay=$value
+    [ "$index" -le 0 ] && break
+    index=$((index - 1))
+  done
+  printf '%s' "$delay"
+}
+
+run_loop() {
+  if ! has_terminal; then
+    say "Pi needs a terminal: run the launcher in a terminal, or install tmux"
+    exit 2
+  fi
+  chain_dir="$project/.pi/chain"
+  mkdir -p "$chain_dir" || exit 1
+  pid_file="$chain_dir/launcher.pid"
+  other=$(cat "$pid_file" 2>/dev/null)
+  if [ -n "$other" ] && [ "$other" != "$$" ] && kill -0 "$other" 2>/dev/null; then
+    say "another launcher (PID $other) already runs for $project (if that process is not a launcher, delete $pid_file)"
+    exit 1
+  fi
+  printf '%s\n' "$$" >"$pid_file"
+  saved_terminal=$(stty -g 2>/dev/null)
+  trap 'restore_terminal; rm -f "$pid_file"' EXIT
+  trap 'printf "\n"; say "stopped"; exit 130' INT
+  trap 'say "stopped"; exit 143' TERM
+
+  run=0
+  quick_exits=0
+  while :; do
+    run=$((run + 1))
+    token="$$-$run"
+    if [ "$run" -eq 1 ]; then message=$START_MESSAGE; else message=$RELAUNCH_MESSAGE; fi
+    started=$(date +%s)
+    watch_heartbeat "$token" &
+    watcher=$!
+    PI_BACKLOG_CHAIN_LAUNCH=$token pi "$message"
+    code=$?
+    restore_terminal
+    kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    if [ $(($(date +%s) - started)) -lt "$FAST_EXIT_SECONDS" ]; then
+      quick_exits=$((quick_exits + 1))
+    else
+      quick_exits=0
+    fi
+    if [ "$quick_exits" -ge "$MAX_FAST_EXITS" ]; then
+      say "Pi exited $quick_exits times in a row within $FAST_EXIT_SECONDS seconds of starting (last exit code $code): giving up"
+      # In tmux the session would close with this message: keep it on screen until someone reads it.
+      if [ -n "${TMUX:-}" ]; then
+        say "press Enter to close this tmux session"
+        read -r _
+      fi
+      exit 1
+    fi
+    delay=$(relaunch_delay "$quick_exits")
+    say "Pi exited (code $code). Relaunching it in $delay seconds; press Ctrl+C to stop the launcher."
+    sleep "$delay"
+  done
+}
+
+if [ "$use_tmux" -eq 1 ] && command -v tmux >/dev/null 2>&1; then
+  run_in_tmux
+fi
+run_loop

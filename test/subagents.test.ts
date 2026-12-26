@@ -6,6 +6,7 @@ import {
   detectSubagents,
   discoverAgents,
   pingSubagents,
+  subagentsCostTotal,
   subagentsRpcReplyEvent,
   type EventBus,
 } from "../src/subagents.ts";
@@ -66,6 +67,32 @@ function installBridge(bus: EventBus, reply: (requestId: string) => unknown) {
 }
 
 const okReply = (requestId: string) => ({ version: 1, requestId, method: "ping", success: true, data: { version: 1 } });
+
+describe("subagentsCostTotal", () => {
+  const costReply = (data: unknown) => (requestId: string) => ({ version: 1, requestId, success: true, data });
+
+  it("asks the cost method and returns the total of parent and children", async () => {
+    const { bus, emitted } = fakeBus();
+    const { timers } = fakeTimers();
+    installBridge(bus, costReply({ version: 1, parent: { cost: 1 }, childTotal: { cost: 2.5 }, total: { cost: 3.5 }, unresolvedAsyncChildren: 0 }));
+
+    await expect(subagentsCostTotal({ bus, newRequestId: () => REQUEST_ID, timers })).resolves.toBe(3.5);
+    expect(emitted[0]?.data).toEqual({ version: 1, requestId: REQUEST_ID, method: "cost", params: {} });
+  });
+
+  it("is undefined without a usable answer", async () => {
+    for (const data of [{ version: 2, total: { cost: 1 } }, { version: 1 }, { version: 1, total: { cost: "1" } }]) {
+      const { bus } = fakeBus();
+      const { timers } = fakeTimers();
+      installBridge(bus, costReply(data));
+      await expect(subagentsCostTotal({ bus, newRequestId: () => REQUEST_ID, timers })).resolves.toBeUndefined();
+    }
+    const clock = fakeTimers();
+    const answer = subagentsCostTotal({ bus: fakeBus().bus, newRequestId: () => REQUEST_ID, timers: clock.timers });
+    clock.fire();
+    await expect(answer).resolves.toBeUndefined();
+  });
+});
 
 describe("pingSubagents", () => {
   it("sends a version 1 ping request and resolves true on a successful reply", async () => {
