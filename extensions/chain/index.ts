@@ -26,6 +26,7 @@ import {
   promoteCommitMessage,
   promotedText,
   promoteNow,
+  promotionFilesRefusal,
   queuePromotion,
   updateItem,
   withAnalystLock,
@@ -499,12 +500,16 @@ async function resumeThawedSession(fresh: SwitchedContext, record: FreezeRecord)
 /** This process as the owner of the analyst lock. */
 const lockOwner: LockOwner = { pid: process.pid, now, isAlive: isProcessAlive };
 
-/** What the analysis write guard needs of the machine: real paths, and the home folder and platform Pi resolves with. */
-const writeGuardEnv: WriteGuardEnv = {
+/**
+ * What the analysis write guard needs of the machine: real paths, Pi's agent folder and the home folder and platform Pi
+ * resolves with. Built at each check: `--agent-dir` sets the agent folder after the modules load.
+ */
+const writeGuardEnv = (): WriteGuardEnv => ({
   realpath: nodeRealPath(fsp),
   configDir: CONFIG_DIR_NAME,
+  agentDir: getAgentDir(),
   piPaths: { homeDir: homedir(), platform: process.platform },
-};
+});
 
 const AnalystItemParams = Type.Object({
   id: Type.String({ description: "Item id: the spec file name without .md, such as ANL-02" }),
@@ -552,7 +557,7 @@ async function analystWriteBlock(
     const config = await analystConfig(paths);
     const loaded = await loadState(files, paths);
     if (!loaded.ok) return { block: true, reason: `invalid ${stateFileName(paths)}: ${loaded.errors.join("; ")}` };
-    const checked = await checkAnalystWrite(tool, path, ctx.cwd, config, loaded.state, writeGuardEnv);
+    const checked = await checkAnalystWrite(tool, path, ctx.cwd, config, loaded.state, writeGuardEnv());
     return checked.ok ? undefined : { block: true, reason: checked.reason };
   } catch (error) {
     return { block: true, reason: `the path could not be checked: ${errorText(error)}` };
@@ -1614,11 +1619,11 @@ export default function (pi: ExtensionAPI) {
   const promoteOrQueue = async (ctx: ExtensionContext, paths: ChainPaths, config: ChainConfig, id: string) => {
     const lock = await acquireLock(files, lockPath(paths), process.pid, now(), isProcessAlive);
     if (lock.kind === "held" && lock.holder.pid !== process.pid) {
-      await queuePromotion(files, paths, id, now());
-      return { kind: "queued" as const, pid: lock.holder.pid };
+      const queued = await queuePromotion(files, paths, config, id, now(), writeGuardEnv());
+      return queued.ok ? { kind: "queued" as const, pid: lock.holder.pid } : { kind: "refused" as const, error: queued.error };
     }
     try {
-      return { kind: "promoted" as const, result: await promoteNow(files, gitIn(ctx.cwd), paths, config, id) };
+      return { kind: "promoted" as const, result: await promoteNow(files, gitIn(ctx.cwd), paths, config, id, writeGuardEnv()) };
     } finally {
       // Held by this process already (taken by an earlier chain step here, no chain running now): left as it was.
       if (lock.kind === "acquired") await releaseChainLock(paths);
@@ -1643,7 +1648,7 @@ export default function (pi: ExtensionAPI) {
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const paths = chainPaths(ctx);
         const config = await analystConfig(paths);
-        const result = await underAnalystLock(paths, () => addItem(files, paths.root, config, params));
+        const result = await underAnalystLock(paths, () => addItem(files, paths.root, config, params, writeGuardEnv()));
         if (!result.ok) throw new Error(result.error);
         return toolText(`${params.id} written to ${result.value}.`, { id: params.id, file: result.value });
       },
@@ -1667,7 +1672,7 @@ export default function (pi: ExtensionAPI) {
           if (!loaded.ok) throw new Error(`invalid ${stateFileName(paths)}: ${loaded.errors.join("; ")}`);
           state = loaded.state;
         }
-        const result = await underAnalystLock(paths, () => updateItem(files, paths.root, config, state, params));
+        const result = await underAnalystLock(paths, () => updateItem(files, paths.root, config, state, params, writeGuardEnv()));
         if (!result.ok) throw new Error(result.error);
         return toolText(`${result.value} updated.`, { id: params.id, file: result.value });
       },
@@ -1686,6 +1691,8 @@ export default function (pi: ExtensionAPI) {
         const { id } = params;
         const paths = chainPaths(ctx);
         const config = await analystConfig(paths);
+        const refusal = await promotionFilesRefusal(paths.root, config, id, writeGuardEnv());
+        if (refusal !== null) throw new Error(refusal);
         const checked = await checkPromotion(files, paths.root, config, id);
         if (!checked.ok) throw new Error(checked.error);
         if (!ctx.hasUI) throw new Error(`${id} not promoted: the operator must approve the promotion in the interactive session`);
@@ -1698,6 +1705,7 @@ export default function (pi: ExtensionAPI) {
         );
         if (!approved) return toolText(`The operator did not approve: ${id} was not promoted.`, { id, promoted: false });
         const done = await underAnalystLock(paths, () => promoteOrQueue(ctx, paths, config, id));
+        if (done.kind === "refused") throw new Error(done.error);
         if (done.kind === "queued") {
           return toolText(
             `${id} is queued: the chain (PID ${done.pid}) is running and promotes it between two batches, before its next batch. The draft stays in ${draftName} until then; the outcome shows in the chain's terminal.`,
@@ -1760,7 +1768,7 @@ export default function (pi: ExtensionAPI) {
   const applyQueuedPromotions = async (ctx: ExtensionContext, paths: ChainPaths, chain: LoadedChain) => {
     let outcomes: Awaited<ReturnType<typeof drainPromotionQueue>>;
     try {
-      outcomes = await drainPromotionQueue(files, gitIn(ctx.cwd), paths, chain.config, lockOwner);
+      outcomes = await drainPromotionQueue(files, gitIn(ctx.cwd), paths, chain.config, lockOwner, writeGuardEnv());
     } catch (error) {
       report(ctx, { level: "warning", message: `Queued spec promotions not applied: ${errorText(error)}` });
       return chain;

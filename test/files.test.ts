@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import {
   NOT_INITIALIZED_MESSAGE,
+  atomicTempPath,
   checkConfig,
   folderRefusal,
   isInitialized,
@@ -234,6 +235,7 @@ describe("checkConfig: folders that reach Pi's or git's own files", () => {
   const PI_REASON = "Pi loads its settings and code from .pi/";
   const CHAIN_REASON = "the chain keeps its own files in .pi/chain/";
   const GIT_REASON = "git keeps its settings and hooks (code it runs) in a .git/ folder";
+  const NESTED_PI_REASON = "Pi loads its settings and code from a .pi/ folder, also one below the project root";
   const refused = (key: string, value: string, reason: string) =>
     `${key} "${value.replace(/\\/g, "/")}" is refused: analysis sessions write in it, and ${reason}`;
 
@@ -282,6 +284,15 @@ describe("checkConfig: folders that reach Pi's or git's own files", () => {
     ["tools/lib/.git/hooks", GIT_REASON],
     ["docs/.GIT/hooks", GIT_REASON],
     [".pi/chain/staging/.git", GIT_REASON],
+    ["docs/.pi", NESTED_PI_REASON],
+    ["docs/.pi/", NESTED_PI_REASON],
+    ["docs/.PI/extensions", NESTED_PI_REASON],
+    ["packages/app/.pi", NESTED_PI_REASON],
+    ["docs/.pi/chain/staging", NESTED_PI_REASON],
+    ["docs/../packages/.pi", NESTED_PI_REASON],
+    ["docs\\.pi", NESTED_PI_REASON],
+    [".pi/chain/staging/.pi", NESTED_PI_REASON],
+    [".pi/chain/drafts/.PI/x", NESTED_PI_REASON],
   ];
 
   it.each(REFUSED)("refuses specsDir %s", (value, reason) => {
@@ -304,7 +315,7 @@ describe("checkConfig: folders that reach Pi's or git's own files", () => {
     });
   });
 
-  it.each(["docs/specs", "specs", "docs", ".pi/chain/staging", ".pi/chain/staging/", ".pi/chain/drafts", ".pi/chain/staging/sub", "docs/.pi", ".piece", ".github", ".gitignore-dir", "chain/staging", "docs/.gitlab", "docs/x.git"])(
+  it.each(["docs/specs", "specs", "docs", ".pi/chain/staging", ".pi/chain/staging/", ".pi/chain/drafts", ".pi/chain/staging/sub", ".piece", ".github", ".gitignore-dir", "chain/staging", "docs/.gitlab", "docs/x.git"])(
     "accepts the folder %s",
     (value) => {
       expect(checkConfig({ specsDir: value, analystStagingDir: value }, ".pi")).toMatchObject({ ok: true });
@@ -318,6 +329,8 @@ describe("checkConfig: folders that reach Pi's or git's own files", () => {
   it("uses the Pi folder name it is given", () => {
     expect(checkConfig({ specsDir: ".agent" }, ".agent")).toMatchObject({ ok: false });
     expect(checkConfig({ specsDir: ".pi" }, ".agent")).toMatchObject({ ok: true });
+    expect(checkConfig({ specsDir: "docs/.pi" }, ".agent")).toMatchObject({ ok: true });
+    expect(checkConfig({ specsDir: "docs/.agent" }, ".agent")).toMatchObject({ ok: false });
   });
 
   it("treats a logs folder under .pi/chain as one of the chain's own folders", () => {
@@ -391,6 +404,12 @@ describe("readSpecTexts", () => {
 
     expect(texts).toEqual(new Map([["A", text]]));
     expect(ops).toEqual([]);
+  });
+});
+
+describe("atomicTempPath", () => {
+  it("is the fixed-name temporary file writeAtomic writes next to its target", () => {
+    expect(atomicTempPath("/project/docs/specs/A-01.md")).toBe("/project/docs/specs/.A-01.md.tmp");
   });
 });
 

@@ -1,7 +1,7 @@
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { PathCheckedTool } from "./analyst-tools.ts";
 import type { ChainConfig } from "./config.ts";
-import { folderRefusal, hasErrorCode, isSpecFileName, writeAtomic, type ChainPaths, type FileSystem, type FolderRule } from "./files.ts";
+import { atomicTempPath, folderRefusal, hasErrorCode, isSpecFileName, writeAtomic, type ChainPaths, type FileSystem, type FolderRule } from "./files.ts";
 import { commitSingleFile, isIgnoredByGit, type GitExec } from "./git.ts";
 import { isValidId, parseItem } from "./item.ts";
 import { acquireLock, releaseLock } from "./lock.ts";
@@ -71,11 +71,13 @@ export const analystWriteDirs = (config: Pick<ChainConfig, "specsDir" | "analyst
   config.analystStagingDir,
 ];
 
-/** What the write guard asks of the machine: real paths, the project's Pi folder name, and the home folder and platform Pi resolves paths with. */
+/** What the write guard asks of the machine: real paths, the project's Pi folder name, Pi's agent folder, and the home folder and platform Pi resolves paths with. */
 export interface WriteGuardEnv {
   readonly realpath: RealPath;
   /** The project's Pi folder name (`.pi`). */
   readonly configDir: string;
+  /** Pi's agent folder (global settings and code), as Pi resolves it now: `PI_CODING_AGENT_DIR` or `--agent-dir` may move it. */
+  readonly agentDir: string;
   readonly piPaths: PiPathEnv;
 }
 
@@ -101,11 +103,12 @@ function relativeInside(root: string, path: string): string | null {
   return relative(root, path).split(sep).join("/") || ".";
 }
 
-/** The real locations of the project and of the two folders the guard protects; each may be a link elsewhere. */
+/** The real locations of the project and of the three folders the guard protects; each may be a link elsewhere. */
 interface RealPlaces {
   readonly root: string;
   readonly pi: string;
   readonly git: string;
+  readonly agent: string;
 }
 
 async function realPlacesOf(root: string, env: WriteGuardEnv): Promise<RealPlaces> {
@@ -113,6 +116,7 @@ async function realPlacesOf(root: string, env: WriteGuardEnv): Promise<RealPlace
     root: await realPathOf(root, env.realpath),
     pi: await realPathOf(resolve(root, env.configDir), env.realpath),
     git: await realPathOf(resolve(root, ".git"), env.realpath),
+    agent: await realPathOf(resolve(root, env.agentDir), env.realpath),
   };
 }
 
@@ -125,12 +129,29 @@ function withoutWindowsTails(path: string, platform: NodeJS.Platform): string {
     .join("/");
 }
 
-/** True when a part of the project-relative `path`, at any depth and in any case, is `.git`. */
-const hasGitPart = (path: string, platform: NodeJS.Platform): boolean =>
+/** True when a part of `path`, at any depth and in any case, is the folder name `name`. */
+const hasPart = (path: string, name: string, platform: NodeJS.Platform): boolean =>
   withoutWindowsTails(path, platform)
     .toLowerCase()
     .split(/[\\/]/)
-    .includes(".git");
+    .includes(name.toLowerCase());
+
+/**
+ * Why `real` is in Pi's agent folder, which holds Pi's global settings and code, or null. A project that lives inside
+ * the agent folder is not affected for paths inside the project; its other paths in the agent folder are refused.
+ */
+function agentRefusal(real: string, places: RealPlaces): string | null {
+  if (!isInsideOrEqual(places.agent, real)) return null;
+  if (isInsideOrEqual(places.agent, places.root) && isInsideOrEqual(places.root, real)) return null;
+  return `it is in Pi's agent folder (${places.agent}), where Pi keeps its global settings and code`;
+}
+
+/** Why a real path outside the project is refused, or null: a `.git` or Pi folder part anywhere in it, whatever lies above the project. */
+function outsideRefusal(real: string, configDir: string, platform: NodeJS.Platform): string | null {
+  if (hasPart(real, ".git", platform)) return "it is inside a .git/ folder, where git keeps its settings and hooks (code it runs)";
+  if (hasPart(real, configDir, platform)) return `it is inside a ${configDir}/ folder, where Pi loads its settings and code from`;
+  return null;
+}
 
 /** An allowed folder at its real location; `refusal` says why analysis sessions may not write in it, or is null. */
 interface RealAllowedDir {
@@ -139,13 +160,16 @@ interface RealAllowedDir {
 }
 
 /**
- * Why a folder at real location `real` fails the folder rule (`folderRefusal`), or null. A folder inside the real Pi
- * folder or the real `.git/` (each may be a link) is judged by the name it has under `<configDir>/` or `.git/`; one
- * that holds them, the project root or a folder above it is refused; any other folder of the project is judged by its
- * path from the project root.
+ * Why a folder at real location `real` fails the folder rule (`folderRefusal`), or null. A folder in Pi's agent folder
+ * is refused. A folder inside the real Pi folder or the real `.git/` (each may be a link) is judged by the name it has
+ * under `<configDir>/` or `.git/`; one that holds them, the project root or a folder above it is refused; any other
+ * folder of the project is judged by its path from the project root; one outside the project is refused when its
+ * real path has a `.git` or Pi folder part.
  */
 function realFolderRefusal(real: string, places: RealPlaces, rule: FolderRule, platform: NodeJS.Platform): string | null {
   const judge = (path: string) => folderRefusal(withoutWindowsTails(path, platform), rule);
+  const inAgent = agentRefusal(real, places);
+  if (inAgent !== null) return inAgent;
   const inPi = relativeInside(places.pi, real);
   if (inPi !== null) return judge(`${rule.configDir}/${inPi}`);
   const inGit = relativeInside(places.git, real);
@@ -154,7 +178,7 @@ function realFolderRefusal(real: string, places: RealPlaces, rule: FolderRule, p
     return `it contains the project's ${rule.configDir}/ and .git/ folders`;
   }
   const inProject = relativeInside(places.root, real);
-  return inProject === null ? null : judge(inProject);
+  return inProject === null ? outsideRefusal(real, rule.configDir, platform) : judge(inProject);
 }
 
 /** The folder rule applied to an allowed folder as configured and at its real location (a link can lead anywhere). */
@@ -178,11 +202,20 @@ function isInPiOrGit(places: RealPlaces, real: string, env: WriteGuardEnv): bool
   return first === env.configDir.toLowerCase() || first === ".git";
 }
 
-/** Why a write at real path `real` inside the allowed folder `dir` is refused, or null: `dir` fails the rule, or the write is in a `.git` folder below it. */
-function writeRefusal(dir: RealAllowedDir, real: string, input: string, platform: NodeJS.Platform): string | null {
+/**
+ * Why a write at real path `real` inside the allowed folder `dir` is refused, or null: `dir` fails the rule, the write
+ * is in a `.git` or Pi folder below it, or it is in Pi's agent folder.
+ */
+function writeRefusal(dir: RealAllowedDir, real: string, input: string, places: RealPlaces, env: WriteGuardEnv): string | null {
   if (dir.refusal !== null) return `${input}: ${dir.refusal}`;
   const below = relative(dir.real, real);
-  return hasGitPart(below, platform) ? `${input} is in a .git folder: git runs code from there, so analysis sessions never write in it` : null;
+  const { platform } = env.piPaths;
+  if (hasPart(below, ".git", platform)) return `${input} is in a .git folder: git runs code from there, so analysis sessions never write in it`;
+  if (hasPart(below, env.configDir, platform)) {
+    return `${input} is in a ${env.configDir} folder: Pi loads its settings and code from there, so analysis sessions never write in it`;
+  }
+  const inAgent = agentRefusal(real, places);
+  return inAgent === null ? null : `${input} (${real}) is refused: analysis sessions never write there, and ${inAgent}`;
 }
 
 /**
@@ -204,16 +237,29 @@ export async function checkAnalystWritePath(
   env: WriteGuardEnv,
 ): Promise<PathCheck> {
   if (typeof input !== "string" || input.trim() === "") return { ok: false, reason: "the path is missing" };
-  const unresolved = (error: unknown) => ({
-    ok: false as const,
-    reason: `${input} could not be resolved: ${error instanceof Error ? error.message : String(error)}`,
-  });
   let absolute: string;
   try {
     absolute = await touchedPath(tool, input, root, env);
   } catch (error) {
-    return unresolved(error);
+    return unresolvedPath(input, error);
   }
+  return checkTouchedPath(absolute, input, root, allowedDirs, logsDir, env);
+}
+
+const unresolvedPath = (input: string, error: unknown) => ({
+  ok: false as const,
+  reason: `${input} could not be resolved: ${error instanceof Error ? error.message : String(error)}`,
+});
+
+/** The folder rule over the file at absolute path `absolute`, called `input` in the messages: the part of the guard after Pi's path resolution. */
+async function checkTouchedPath(
+  absolute: string,
+  input: string,
+  root: string,
+  allowedDirs: readonly string[],
+  logsDir: string,
+  env: WriteGuardEnv,
+): Promise<PathCheck> {
   if (!isStrictlyInside(root, absolute)) return { ok: false, reason: `${input} is outside the project` };
   try {
     const real = await realPathOf(absolute, env.realpath);
@@ -222,7 +268,7 @@ export async function checkAnalystWritePath(
     const dirs = await Promise.all(allowedDirs.map((dir) => inspectAllowedDir(dir, root, places, rule, env)));
     let refused: string | null = null;
     for (const dir of dirs.filter((candidate) => isStrictlyInside(candidate.real, real))) {
-      const reason = writeRefusal(dir, real, input, env.piPaths.platform);
+      const reason = writeRefusal(dir, real, input, places, env);
       if (reason === null) return { ok: true, path: real };
       refused ??= reason;
     }
@@ -231,9 +277,25 @@ export async function checkAnalystWritePath(
       return { ok: false, reason: `${input} is in ${env.configDir}/ or .git/: analysis sessions never write there, except in their own folders` };
     }
   } catch (error) {
-    return unresolved(error);
+    return unresolvedPath(input, error);
   }
   return { ok: false, reason: `${input} is outside ${allowedDirs.join(" and ")}: analysis sessions write specs and drafts only` };
+}
+
+/** The folders the `chain_*` tools write, with the logs folder the folder rule treats as the chain's own. */
+type AnalystFolders = Pick<ChainConfig, "specsDir" | "analystStagingDir" | "logsDir">;
+
+/**
+ * The write guard's rule (`checkAnalystWritePath`) applied to files the `chain_*` tools write, move or remove, named
+ * relative to the project root. Returns why the first refused file is refused, or null when all may be touched. Run it
+ * before the first change, so a refused operation leaves nothing behind.
+ */
+export async function analystFilesRefusal(root: string, config: AnalystFolders, names: readonly string[], env: WriteGuardEnv): Promise<string | null> {
+  for (const name of names) {
+    const checked = await checkTouchedPath(resolve(root, name), name, root, analystWriteDirs(config), config.logsDir, env);
+    if (!checked.ok) return checked.reason;
+  }
+  return null;
 }
 
 /** Why the spec of an item the chain has `in_progress` cannot change: the running session read the old one. */
@@ -309,17 +371,21 @@ const invalidSpec = (errors: readonly string[]) => failed(`invalid spec: ${error
 
 /**
  * `chain_add_item`: writes a new spec, atomically, into the specs or the staging folder. Refused when the spec is not
- * valid or the id already exists in that folder or in the specs folder. The caller holds the analyst lock.
+ * valid, the id already exists in that folder or in the specs folder, or a file it writes is refused by the write
+ * guard's rule (`analystFilesRefusal`). The caller holds the analyst lock.
  */
 export async function addItem(
   fs: FileSystem,
   root: string,
-  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  config: AnalystFolders,
   request: AnalystItemRequest,
+  env: WriteGuardEnv,
 ): Promise<AnalystResult> {
   const errors = itemContentErrors(request.id, request.content);
   if (errors.length > 0) return invalidSpec(errors);
   const name = analystFileName(config, request.folder, request.id);
+  const refusal = await analystFilesRefusal(root, config, [name, atomicTempPath(name)], env);
+  if (refusal !== null) return failed(refusal);
   const specName = analystFileName(config, "specs", request.id);
   if ((await fs.readText(join(root, specName))) !== null) {
     return failed(`${request.id} already exists as ${specName}: use chain_update_item to change it`);
@@ -334,18 +400,22 @@ export async function addItem(
 /**
  * `chain_update_item`: rewrites an existing spec, atomically. Refused when the spec is not valid or missing, and for
  * an item of the specs folder that the chain has `in_progress`: the running session read the old spec, so a change
- * now would be half applied. The caller holds the analyst lock.
+ * now would be half applied, and when a file it writes is refused by the write guard's rule (`analystFilesRefusal`).
+ * The caller holds the analyst lock.
  */
 export async function updateItem(
   fs: FileSystem,
   root: string,
-  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  config: AnalystFolders,
   state: ChainState,
   request: AnalystItemRequest,
+  env: WriteGuardEnv,
 ): Promise<AnalystResult> {
   const errors = itemContentErrors(request.id, request.content);
   if (errors.length > 0) return invalidSpec(errors);
   const name = analystFileName(config, request.folder, request.id);
+  const refusal = await analystFilesRefusal(root, config, [name, atomicTempPath(name)], env);
+  if (refusal !== null) return failed(refusal);
   if ((await fs.readText(join(root, name))) === null) {
     return failed(`${name} does not exist: use chain_add_item to create it`);
   }
@@ -413,6 +483,18 @@ export async function checkPromotion(
   return { ok: true, value: text };
 }
 
+/**
+ * Why the files a promotion of `id` writes, moves or removes may not be touched, or null: the draft, the temporary
+ * file `writeAtomic` puts it back through, and the spec (`analystFilesRefusal`). An id that names no spec file is
+ * refused first, with `itemIdError`.
+ */
+export async function promotionFilesRefusal(root: string, config: AnalystFolders, id: string, env: WriteGuardEnv): Promise<string | null> {
+  const idError = itemIdError(id);
+  if (idError) return idError;
+  const draftName = analystFileName(config, "staging", id);
+  return analystFilesRefusal(root, config, [draftName, atomicTempPath(draftName), analystFileName(config, "specs", id)], env);
+}
+
 /** How a draft was promoted: committed alone, or only moved because git ignores the spec file. */
 export type Promoted = { readonly kind: "committed"; readonly commit: string } | { readonly kind: "ignored" };
 
@@ -427,16 +509,20 @@ export function promotedText(config: Pick<ChainConfig, "specsDir" | "analystStag
 /**
  * Promotes the draft `id`: checks it (`checkPromotion`), moves it from the staging folder to the specs folder and
  * commits that file alone (`<ID>: add spec`). When the commit fails the spec goes back to the staging folder. When git
- * ignores the spec file (a specs folder kept out of the repository) it is moved without a commit. The caller holds
- * the chain lock, so no item is between stage and commit, and the analyst lock.
+ * ignores the spec file (a specs folder kept out of the repository) it is moved without a commit. Nothing is touched
+ * when a file it would write, move or remove is refused (`promotionFilesRefusal`). The caller holds the chain lock, so
+ * no item is between stage and commit, and the analyst lock.
  */
 export async function promoteDraft(
   fs: FileSystem,
   git: GitExec,
   root: string,
-  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  config: AnalystFolders,
   id: string,
+  env: WriteGuardEnv,
 ): Promise<AnalystResult<Promoted>> {
+  const refusal = await promotionFilesRefusal(root, config, id, env);
+  if (refusal !== null) return failed(refusal);
   const checked = await checkPromotion(fs, root, config, id);
   if (!checked.ok) return checked;
   const draftPath = join(root, analystFileName(config, "staging", id));
@@ -470,9 +556,22 @@ export const promoteQueueDir = (paths: ChainPaths) => join(paths.root, paths.con
 /** The queue file of the promotion of `id`. */
 const queuedPromotionPath = (paths: ChainPaths, id: string) => join(promoteQueueDir(paths), `${id}.json`);
 
-/** Records that the draft `id` is to be promoted by the chain between two batches. */
-export async function queuePromotion(fs: FileSystem, paths: ChainPaths, id: string, requestedAt: string): Promise<void> {
+/**
+ * Records that the draft `id` is to be promoted by the chain between two batches. Refused, with nothing recorded, when
+ * the promotion would touch a refused file (`promotionFilesRefusal`); the chain checks again when it applies the queue.
+ */
+export async function queuePromotion(
+  fs: FileSystem,
+  paths: ChainPaths,
+  config: AnalystFolders,
+  id: string,
+  requestedAt: string,
+  env: WriteGuardEnv,
+): Promise<AnalystResult<void>> {
+  const refusal = await promotionFilesRefusal(paths.root, config, id, env);
+  if (refusal !== null) return failed(refusal);
   await writeAtomic(fs, queuedPromotionPath(paths, id), `${JSON.stringify({ id, requestedAt })}\n`);
+  return { ok: true, value: undefined };
 }
 
 /**
@@ -483,10 +582,11 @@ export async function promoteNow(
   fs: FileSystem,
   git: GitExec,
   paths: ChainPaths,
-  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  config: AnalystFolders,
   id: string,
+  env: WriteGuardEnv,
 ): Promise<AnalystResult<Promoted>> {
-  const result = await promoteDraft(fs, git, paths.root, config, id);
+  const result = await promoteDraft(fs, git, paths.root, config, id, env);
   if (result.ok) await fs.remove(queuedPromotionPath(paths, id));
   return result;
 }
@@ -505,16 +605,18 @@ export type PromotionOutcome =
   | { readonly id: string; readonly ok: false; readonly error: string };
 
 /**
- * Applies the queued promotions, between two batches: each is checked again and promoted (`promoteDraft`),
- * then leaves the queue whatever the outcome, so a refused one is reported once. The caller holds the chain lock.
+ * Applies the queued promotions, between two batches: each is checked again, files included (a link may have changed
+ * since it was queued), and promoted (`promoteDraft`), then leaves the queue whatever the outcome, so a refused one
+ * is reported once. The caller holds the chain lock.
  * While another analysis session holds the analyst lock nothing is applied: the queue waits for the next batch.
  */
 export async function drainPromotionQueue(
   fs: FileSystem,
   git: GitExec,
   paths: ChainPaths,
-  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  config: AnalystFolders,
   owner: LockOwner,
+  env: WriteGuardEnv,
 ): Promise<PromotionOutcome[]> {
   if ((await queuedPromotions(fs, paths)).length === 0) return [];
   const locked = await withAnalystLock(fs, paths, owner, async () => {
@@ -522,7 +624,7 @@ export async function drainPromotionQueue(
     for (const id of await queuedPromotions(fs, paths)) {
       let outcome: PromotionOutcome;
       try {
-        const result = await promoteDraft(fs, git, paths.root, config, id);
+        const result = await promoteDraft(fs, git, paths.root, config, id, env);
         outcome = result.ok ? { id, ok: true, promoted: result.value } : { id, ok: false, error: result.error };
       } catch (error) {
         outcome = { id, ok: false, error: error instanceof Error ? error.message : String(error) };

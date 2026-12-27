@@ -6,6 +6,7 @@ All notable changes to this package are documented here. Pi shows the entries ne
 
 ### Added
 
+- Analysis sessions can no longer reach Pi's or git's files through their specs and staging folders: a `.pi` folder at any depth is refused like `.git` (a `specsDir` such as `packages/app/.pi` is now a config error); links, also outside the project, into `.pi/`, `.git/` or Pi's agent folder are refused; and the `chain_*` tools and queued promotions check where each file really is, like `write` and `edit`.
 - Retries: a failed attempt is tried again after `retry.backoffMinutes` (the last value repeats) until `retry.maxAttempts`; meanwhile the item is "retry pending" and its dependents wait. After the last attempt it is `failed` and its dependents are parked. Failed items already in `state.json` stay final.
 - Quota and rate limit errors freeze the chain without counting an attempt; a small test call (at the reset time of the error, else the weekly reset for weekly limits, else every `retry.quotaPollMinutes`) thaws it. Credential and billing errors stop the chain with the cause.
 - Watchdog: a run without progress for `watchdogMinutes` is stopped as a failed attempt; a heartbeat file is written during runs.

@@ -209,10 +209,10 @@ function logsFolderName(rule: FolderRule): string | null {
 
 /**
  * Why a project-relative folder (`/` or `\` separators, any case) may not hold what analysis sessions write, or null
- * when it may. Refused: the project root, anything in `<configDir>/` (Pi loads its settings and code from there) or in
- * a `.git/` folder at any depth (git runs hooks from there), except a subfolder of `<configDir>/chain/` the chain
- * does not use for its own files, such as the default `<configDir>/chain/staging`. The shared rule of the config
- * check and the write guard.
+ * when it may. Refused: the project root, anything in `<configDir>/` (Pi loads its settings and code from there), a
+ * `<configDir>/` folder at any depth (Pi started in that folder loads it) or a `.git/` folder at any depth (git runs
+ * hooks from there), except a subfolder of the project's own `<configDir>/chain/` the chain does not use for its own
+ * files, such as the default `<configDir>/chain/staging`. The shared rule of the config check and the write guard.
  */
 export function folderRefusal(folder: string, rule: FolderRule): string | null {
   const segments = lowerSegments(folder);
@@ -220,6 +220,9 @@ export function folderRefusal(folder: string, rule: FolderRule): string | null {
   const configDir = rule.configDir;
   if (first === undefined) return `it is the project root, which holds ${configDir}/ and .git/`;
   if (segments.includes(".git")) return "git keeps its settings and hooks (code it runs) in a .git/ folder";
+  if (segments.slice(1).includes(configDir.toLowerCase())) {
+    return `Pi loads its settings and code from a ${configDir}/ folder, also one below the project root`;
+  }
   if (first !== configDir.toLowerCase()) return null;
   if (second !== "chain") return `Pi loads its settings and code from ${configDir}/`;
   if (third === undefined || CHAIN_OWN_NAMES.includes(third)) return `the chain keeps its own files in ${configDir}/chain/`;
@@ -340,9 +343,12 @@ export async function readSpecTexts(
   return texts;
 }
 
+/** The fixed-name temporary file `writeAtomic` writes before it renames it over `path`. */
+export const atomicTempPath = (path: string): string => join(dirname(path), `.${basename(path)}.tmp`);
+
 /** Writes a temporary file in the target's folder, then renames it over the target, so the target is never partial. */
 export async function writeAtomic(fs: FileSystem, path: string, text: string): Promise<void> {
-  const tmpPath = join(dirname(path), `.${basename(path)}.tmp`);
+  const tmpPath = atomicTempPath(path);
   await fs.mkdir(dirname(path));
   await fs.writeText(tmpPath, text);
   await fs.rename(tmpPath, path);
