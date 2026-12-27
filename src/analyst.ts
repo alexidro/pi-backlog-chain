@@ -1,43 +1,17 @@
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import type { PathCheckedTool } from "./analyst-tools.ts";
 import type { ChainConfig } from "./config.ts";
 import { hasErrorCode, isSpecFileName, writeAtomic, type ChainPaths, type FileSystem } from "./files.ts";
 import { commitSingleFile, isIgnoredByGit, type GitExec } from "./git.ts";
 import { isValidId, parseItem } from "./item.ts";
 import { acquireLock, releaseLock } from "./lock.ts";
+import { piReadCandidates, resolvePiPath, type PiPathEnv } from "./pi-paths.ts";
 import type { ChainState } from "./state.ts";
 
 /** Terminal title of an analysis session. */
 export const ANALYSIS_TITLE = "π Analysis";
 /** Footer status of an analysis session; `warning` is the theme's yellow. */
 export const ANALYSIS_STATUS = { text: "backlog analysis", color: "warning" } as const;
-
-/** Tools turned off with `setActiveTools` in analysis sessions. */
-export const ANALYST_DISABLED_TOOLS: readonly string[] = ["bash", "subagent", "subagents_enable"];
-/**
- * Tools the `tool_call` guard blocks in analysis sessions: the disabled ones, which another extension may turn on
- * again or a codemode script may call while inactive, and `powershell`, the shell of Windows.
- */
-export const ANALYST_BLOCKED_TOOLS: readonly string[] = [...ANALYST_DISABLED_TOOLS, "powershell"];
-/** Built-in tools that write a file: allowed only inside the specs and staging folders. */
-const PATH_CHECKED_TOOLS: readonly string[] = ["write", "edit"];
-
-/** The active tools without the ones analysis sessions turn off. */
-export const withoutDisabledTools = (active: readonly string[]): string[] =>
-  active.filter((name) => !ANALYST_DISABLED_TOOLS.includes(name));
-
-export type ToolGate =
-  | { readonly kind: "allow" }
-  | { readonly kind: "block"; readonly reason: string }
-  /** A file write: allowed only for a path that `checkAnalystWritePath` accepts. */
-  | { readonly kind: "check_path" };
-
-/** What the analysis guard does with a tool call, from the tool name alone. */
-export function analystToolGate(toolName: string): ToolGate {
-  if (ANALYST_BLOCKED_TOOLS.includes(toolName)) {
-    return { kind: "block", reason: `${toolName} is disabled in analysis sessions: they can read code and write specs only` };
-  }
-  return PATH_CHECKED_TOOLS.includes(toolName) ? { kind: "check_path" } : { kind: "allow" };
-}
 
 /**
  * Canonical form of an absolute path, symlinks resolved. Returns null when nothing exists at `path`; throws for
@@ -91,45 +65,66 @@ function isStrictlyInside(parent: string, child: string): boolean {
 
 export type PathCheck = { readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: string };
 
-/** Unicode spaces Pi's file tools turn into plain spaces before resolving a path. */
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
 /** The folders analysis sessions may write to, relative to the project root. */
 export const analystWriteDirs = (config: Pick<ChainConfig, "specsDir" | "analystStagingDir">): string[] => [
   config.specsDir,
   config.analystStagingDir,
 ];
 
+/** What the write guard asks of the machine: real paths, and the home folder and platform Pi resolves paths with. */
+export interface WriteGuardEnv {
+  readonly realpath: RealPath;
+  readonly piPaths: PiPathEnv;
+}
+
 /**
- * Checks the `path` argument of a `write` or `edit` call in an analysis session, resolved the way Pi's file tools do
- * (a leading `@` dropped, relative to the project root). Accepted only when its real path, symlinks resolved through
- * the nearest existing parent, is inside one of `allowedDirs` (relative to `root`). Anything that cannot be resolved
- * is refused: a missing or non-string path, `~` and `file:` forms, a path outside the project, a resolution error.
+ * The path Pi's tool touches for `input`: for `write` the path as Pi places it; for `edit` the first place Pi may take
+ * the path to name (`piReadCandidates`) where something exists, or the path as written when nothing does.
+ */
+async function touchedPath(tool: PathCheckedTool, input: string, root: string, env: WriteGuardEnv): Promise<string> {
+  if (tool === "write") return resolvePiPath(input, root, env.piPaths);
+  const candidates = piReadCandidates(input, root, env.piPaths);
+  for (const candidate of candidates) {
+    if ((await env.realpath(candidate)) !== null) return candidate;
+  }
+  return candidates[0] ?? resolvePiPath(input, root, env.piPaths);
+}
+
+/**
+ * Checks the `path` argument of a `write` or `edit` call in an analysis session, resolved exactly as that Pi tool does
+ * (`~` and `file://` as Pi does, a leading `@` or a Unicode space left in the name, relative to the project root).
+ * Accepted only when its real path, symlinks resolved through the nearest existing parent, is inside one of
+ * `allowedDirs` (relative to `root`). Anything that cannot be resolved is refused: a missing or non-string path, a path
+ * outside the project, a resolution error.
  */
 export async function checkAnalystWritePath(
+  tool: PathCheckedTool,
   input: unknown,
   root: string,
   allowedDirs: readonly string[],
-  realpath: RealPath,
+  env: WriteGuardEnv,
 ): Promise<PathCheck> {
   if (typeof input !== "string" || input.trim() === "") return { ok: false, reason: "the path is missing" };
-  let cleaned = input.replace(UNICODE_SPACES, " ");
-  if (cleaned.startsWith("@")) cleaned = cleaned.slice(1);
-  if (cleaned.startsWith("~") || cleaned.startsWith("file:")) {
-    return { ok: false, reason: `${input}: paths starting with ~ or file: are not allowed in analysis sessions` };
-  }
-  const absolute = resolve(root, cleaned);
-  if (!isStrictlyInside(root, absolute)) return { ok: false, reason: `${input} is outside the project` };
-  const outside = `${input} is outside ${allowedDirs.join(" and ")}: analysis sessions write specs and drafts only`;
+  const unresolved = (error: unknown) => ({
+    ok: false as const,
+    reason: `${input} could not be resolved: ${error instanceof Error ? error.message : String(error)}`,
+  });
+  let absolute: string;
   try {
-    const real = await realPathOf(absolute, realpath);
+    absolute = await touchedPath(tool, input, root, env);
+  } catch (error) {
+    return unresolved(error);
+  }
+  if (!isStrictlyInside(root, absolute)) return { ok: false, reason: `${input} is outside the project` };
+  try {
+    const real = await realPathOf(absolute, env.realpath);
     for (const dir of allowedDirs) {
-      if (isStrictlyInside(await realPathOf(resolve(root, dir), realpath), real)) return { ok: true, path: real };
+      if (isStrictlyInside(await realPathOf(resolve(root, dir), env.realpath), real)) return { ok: true, path: real };
     }
   } catch (error) {
-    return { ok: false, reason: `${input} could not be resolved: ${error instanceof Error ? error.message : String(error)}` };
+    return unresolved(error);
   }
-  return { ok: false, reason: outside };
+  return { ok: false, reason: `${input} is outside ${allowedDirs.join(" and ")}: analysis sessions write specs and drafts only` };
 }
 
 /** Why the spec of an item the chain has `in_progress` cannot change: the running session read the old one. */
@@ -142,17 +137,18 @@ const inProgressSpecError = (id: string) =>
  * get around it. A specs folder that cannot be resolved refuses the write.
  */
 export async function checkAnalystWrite(
+  tool: PathCheckedTool,
   input: unknown,
   root: string,
   config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
   state: ChainState,
-  realpath: RealPath,
+  env: WriteGuardEnv,
 ): Promise<PathCheck> {
-  const checked = await checkAnalystWritePath(input, root, analystWriteDirs(config), realpath);
+  const checked = await checkAnalystWritePath(tool, input, root, analystWriteDirs(config), env);
   if (!checked.ok) return checked;
   let specsDir: string;
   try {
-    specsDir = await realPathOf(resolve(root, config.specsDir), realpath);
+    specsDir = await realPathOf(resolve(root, config.specsDir), env.realpath);
   } catch (error) {
     return { ok: false, reason: `${config.specsDir} could not be resolved: ${error instanceof Error ? error.message : String(error)}` };
   }

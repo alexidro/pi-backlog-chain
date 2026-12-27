@@ -32,6 +32,8 @@ All notable changes to this package are documented here. Pi shows the entries ne
 - Listening mode: with an empty queue the chain stays alive (footer `backlog chain listening...`, green) and starts again when the specs change. The specs folder is watched from `session_start` of a chain session (changes to `README.md` and `_*` files are ignored), with a debounce of `watcher.debounceSeconds` and a fallback poll every `watcher.fallbackPollMinutes`; everything is closed on `session_shutdown`. The lock is taken before selecting and released when the session closes. The state machine is a pure function. The specs folder is now owned by the chain's git rules (never committed, saved or cleaned, and not part of the clean-tree check). Escape no longer gives the lock back.
 - Reports after a stop: once the chain has stopped because of an error (failed verification step, files left after a commit, state not written after a commit), later `chain_report` calls from the same session are refused before any git or state work, with a message telling the agent to end its turn. The stop is cleared by `/backlog-chain-start`; an Escape pause does not count as a stop.
 
+- `analysisExtraTools` in `.pi/chain.json` (and in `/backlog-chain-setup` and `/backlog-chain-config`): more tools allowed in analysis sessions.
+
 ### Changed
 
 - The final reviewer runs as `pi --mode json` instead of `pi -p`, so its cost counts towards `maxCostPerChain`.
@@ -39,7 +41,9 @@ All notable changes to this package are documented here. Pi shows the entries ne
 - Every dialog of `/backlog-chain-setup` and `/backlog-chain-config` now says what it asks and what each answer does. Each setting has a short explanation with an example (what it is, what it controls, what changing it does; the settings that are not used yet say so), shown under the question, with "Type a new value, or press Enter to keep it" or "Pick one. The first option is the default (current) value". The first dialog explains what the setup creates and what "Use defaults", "Configure step by step" and "Cancel" do; the existing specs folder, foreign backlog, specs elsewhere, `.gitignore` (what `.pi/chain/` holds, why to ignore it, why a changed `.gitignore` must be committed), not-initialized and confirmation dialogs explain their choices, and the `.gitignore` choices say what happens. A long list of models leaves no room for the explanation at 24 rows: it is dropped before the choices are.
 - Setup checks `.pi/chain/state.json` before its first question: an unreadable or invalid file stops `/backlog-chain-setup` with the error and writes nothing, instead of failing after the confirmation. The same check still runs before writing.
 - A project without `.pi/chain.json` is no longer read as "defaults": every command except `/backlog-chain-setup` requires the setup first.
+- Analysis sessions use an allow list of tools instead of a block list: tools added by newer pi-subagents versions or by other extensions are no longer usable there unless listed.
 
 ### Fixed
 
+- Analysis sessions resolve `write` and `edit` paths exactly as Pi does: a path starting with `@` could pass the check and create a file outside the allowed folders.
 - Freeze, stop and startup notices: a stop typed during a step that ends with nothing to do now pauses the chain instead of showing `listening`; a frozen chain keeps its lock when an error stops it while the freeze is being recorded and when you move between sessions; a second `/backlog-chain-thaw` is refused while one is in progress; giving up a freeze closes the items as interrupted; the startup notice of a frozen or interrupted chain is shown after the session's messages, so it stays visible on small screens, and pre-fills the command only when the editor is empty.

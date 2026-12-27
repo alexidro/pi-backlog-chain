@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import * as fsp from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -15,11 +16,9 @@ import {
   ANALYSIS_STATUS,
   ANALYSIS_TITLE,
   ANALYST_BUSY_MESSAGE,
-  ANALYST_DISABLED_TOOLS,
   ANALYST_FOLDERS,
   addItem,
   analystFileName,
-  analystToolGate,
   checkAnalystWrite,
   checkPromotion,
   drainPromotionQueue,
@@ -30,10 +29,20 @@ import {
   queuePromotion,
   updateItem,
   withAnalystLock,
-  withoutDisabledTools,
   type AnalystFolder,
   type LockOwner,
+  type WriteGuardEnv,
 } from "../../src/analyst.ts";
+import {
+  analystActiveTools,
+  analystToolGate,
+  analystToolPolicy,
+  policyWarnings,
+  sameToolSet,
+  type AnalystToolPolicy,
+  type InstalledTool,
+  type PathCheckedTool,
+} from "../../src/analyst-tools.ts";
 import {
   capReached,
   newRunRecord,
@@ -490,8 +499,11 @@ async function resumeThawedSession(fresh: SwitchedContext, record: FreezeRecord)
 /** This process as the owner of the analyst lock. */
 const lockOwner: LockOwner = { pid: process.pid, now, isAlive: isProcessAlive };
 
-/** Resolves the real paths the analysis write guard compares. */
-const realPath = nodeRealPath(fsp);
+/** What the analysis write guard needs of the machine: real paths, and the home folder and platform Pi resolves with. */
+const writeGuardEnv: WriteGuardEnv = {
+  realpath: nodeRealPath(fsp),
+  piPaths: { homeDir: homedir(), platform: process.platform },
+};
 
 const AnalystItemParams = Type.Object({
   id: Type.String({ description: "Item id: the spec file name without .md, such as ANL-02" }),
@@ -528,14 +540,18 @@ async function underAnalystLock<T>(paths: ChainPaths, work: () => Promise<T>): P
  * staging folder, and for the spec of an item the chain has in progress. It fails closed: an untrusted project,
  * unreadable settings or state, or an unresolvable path block the call.
  */
-async function analystWriteBlock(ctx: ExtensionContext, path: unknown): Promise<{ block: true; reason: string } | undefined> {
+async function analystWriteBlock(
+  ctx: ExtensionContext,
+  tool: PathCheckedTool,
+  path: unknown,
+): Promise<{ block: true; reason: string } | undefined> {
   if (!ctx.isProjectTrusted()) return { block: true, reason: "the project is not trusted: analysis sessions write nothing" };
   try {
     const paths = chainPaths(ctx);
     const config = await analystConfig(paths);
     const loaded = await loadState(files, paths);
     if (!loaded.ok) return { block: true, reason: `invalid ${stateFileName(paths)}: ${loaded.errors.join("; ")}` };
-    const checked = await checkAnalystWrite(path, ctx.cwd, config, loaded.state, realPath);
+    const checked = await checkAnalystWrite(tool, path, ctx.cwd, config, loaded.state, writeGuardEnv);
     return checked.ok ? undefined : { block: true, reason: checked.reason };
   } catch (error) {
     return { block: true, reason: `the path could not be checked: ${errorText(error)}` };
@@ -560,6 +576,8 @@ function availableModels(ctx: ExtensionContext): string[] {
 interface SetupServices {
   readonly git: GitExec;
   discoverAgents(): Promise<readonly string[]>;
+  /** The tools Pi has registered, for the analysis tools question. */
+  installedTools(): readonly InstalledTool[];
 }
 
 const questionContext = async (
@@ -570,6 +588,7 @@ const questionContext = async (
   configDir: CONFIG_DIR_NAME,
   models: availableModels(ctx),
   agents: await services.discoverAgents(),
+  tools: services.installedTools(),
   valueLabel,
 });
 
@@ -580,7 +599,7 @@ async function askQuestions(
   draft: Draft,
   context: QuestionContext,
 ): Promise<Draft | undefined> {
-  let state = startQuestionnaire(questionnaire, draft);
+  let state = startQuestionnaire(questionnaire, draft, context);
   for (let prompt = promptFor(questionnaire, state, context); prompt; prompt = promptFor(questionnaire, state, context)) {
     const answer =
       prompt.kind === "select" ? await ctx.ui.select(prompt.title, [...prompt.options]) : await ctx.ui.input(prompt.title);
@@ -1073,6 +1092,15 @@ export default function (pi: ExtensionAPI) {
   /** What the pi-subagents RPC needs: this session's event bus, request ids and timers. */
   const subagentsEnv = () => ({ bus: pi.events, newRequestId: randomUUID, timers: realTimers });
 
+  /** The tools Pi has registered, active or not, with where each comes from. */
+  const installedTools = (): InstalledTool[] =>
+    pi.getAllTools().map((tool) => ({
+      name: tool.name,
+      source: tool.sourceInfo.source,
+      path: tool.sourceInfo.path,
+      ...(tool.namespace ? { namespace: tool.namespace.name } : {}),
+    }));
+
   /** Pings pi-subagents on this session's event bus and checks the registered tools (see `detectSubagents`). */
   const detectSubagentsNow = () =>
     detectSubagents({ ...subagentsEnv(), toolNames: () => pi.getAllTools().map((tool) => tool.name) });
@@ -1322,6 +1350,7 @@ export default function (pi: ExtensionAPI) {
 
   const setupServices = (ctx: ExtensionContext): SetupServices => ({
     git: gitIn(ctx.cwd),
+    installedTools,
     // pi-subagents reports no agent list over its RPC: the agents come from the folders it reads, next to its builtins.
     discoverAgents: async () =>
       (await detectSubagentsNow()).detected
@@ -1549,17 +1578,35 @@ export default function (pi: ExtensionAPI) {
     });
 
   /**
-   * Turns off `bash` and the subagent tools. Run at session start and before every run, since another extension may
-   * register or turn them on later; the `tool_call` guard blocks them anyway.
+   * The allow list of this analysis session: the base tools and the project's `analysisExtraTools`. An untrusted
+   * project or settings that cannot be read add no extra tool: the list never gets wider for a failure.
    */
-  const restrictAnalystTools = (ctx: ExtensionContext) => {
-    const active = pi.getActiveTools();
-    const allowed = withoutDisabledTools(active);
-    if (allowed.length !== active.length) pi.setActiveTools(allowed);
-    const left = pi.getActiveTools().filter((name) => ANALYST_DISABLED_TOOLS.includes(name));
+  const analystPolicy = async (ctx: ExtensionContext): Promise<AnalystToolPolicy> => {
+    let extra: readonly string[] = [];
+    if (ctx.isProjectTrusted()) {
+      try {
+        extra = (await analystConfig(chainPaths(ctx))).analysisExtraTools;
+      } catch {
+        // Not initialized or invalid: the tools that write say so when they run.
+      }
+    }
+    return analystToolPolicy(installedTools(), extra);
+  };
+
+  /**
+   * Makes the allowed tools, and only them, the active ones. Run at session start, before every run and after
+   * `tool_search` and `web_enable`, since another extension may register or turn tools on later; the `tool_call` guard
+   * blocks the others anyway. Returns the policy it applied.
+   */
+  const restrictAnalystTools = async (ctx: ExtensionContext): Promise<AnalystToolPolicy> => {
+    const policy = await analystPolicy(ctx);
+    const wanted = analystActiveTools(installedTools(), policy);
+    if (!sameToolSet(pi.getActiveTools(), wanted)) pi.setActiveTools(wanted);
+    const left = pi.getActiveTools().filter((name) => !policy.allowed.has(name));
     if (left.length > 0) {
       report(ctx, { level: "warning", message: `Analysis session: ${left.join(", ")} could not be turned off; their calls are still blocked` });
     }
+    return policy;
   };
 
   /** Promotes the draft now when no chain holds the lock, or queues it for the running chain. */
@@ -1673,7 +1720,7 @@ export default function (pi: ExtensionAPI) {
    */
   const startAnalysisSession = async (ctx: ExtensionContext) => {
     showAnalysis(ctx);
-    restrictAnalystTools(ctx);
+    await restrictAnalystTools(ctx);
     if (!ctx.isProjectTrusted()) {
       report(ctx, { level: "warning", message: "Analysis session: the project is not trusted, so the analysis tools are off and no file can be written" });
       return;
@@ -1684,7 +1731,8 @@ export default function (pi: ExtensionAPI) {
       report(ctx, { level: "warning", message: `Analysis session: ${errorText(error)}; writes are blocked until it is fixed` });
     }
     registerAnalystTools();
-    restrictAnalystTools(ctx);
+    const policy = await restrictAnalystTools(ctx);
+    for (const warning of policyWarnings(policy)) report(ctx, { level: "warning", message: `Analysis session: ${warning}` });
   };
 
   /** Closes the items an earlier batch left `in_progress` and saves their changes; returns the updated chain. */
@@ -2715,15 +2763,26 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
-    if (marker?.kind === "analysis") restrictAnalystTools(ctx);
+    if (marker?.kind === "analysis") await restrictAnalystTools(ctx);
   });
 
-  // Analysis sessions only: every other session is left alone.
+  // These two turn other tools on during a run: the allow list is applied again before the next model call.
+  pi.on("tool_result", async (event, ctx) => {
+    if (marker?.kind === "analysis" && (event.toolName === "tool_search" || event.toolName === "web_enable")) {
+      await restrictAnalystTools(ctx);
+    }
+  });
+
+  // Analysis sessions only: every other session is left alone. Any tool the allow list does not name is blocked.
   pi.on("tool_call", async (event, ctx) => {
     if (marker?.kind !== "analysis") return undefined;
-    const gate = analystToolGate(event.toolName);
-    if (gate.kind === "allow") return undefined;
-    if (gate.kind === "block") return { block: true, reason: gate.reason };
-    return analystWriteBlock(ctx, (event.input as { path?: unknown }).path);
+    try {
+      const gate = analystToolGate(event.toolName, await analystPolicy(ctx));
+      if (gate.kind === "allow") return undefined;
+      if (gate.kind === "block") return { block: true, reason: gate.reason };
+      return await analystWriteBlock(ctx, gate.tool, (event.input as { path?: unknown }).path);
+    } catch (error) {
+      return { block: true, reason: `the tool call could not be checked: ${errorText(error)}` };
+    }
   });
 }

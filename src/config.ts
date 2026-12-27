@@ -1,3 +1,5 @@
+import { isForbiddenTool } from "./analyst-tools.ts";
+
 export const EXECUTORS = ["auto", "pi-subagents", "direct"] as const;
 export type Executor = (typeof EXECUTORS)[number];
 
@@ -35,6 +37,8 @@ export interface ChainConfig {
   readonly backlog: string;
   readonly specsDir: string;
   readonly analystStagingDir: string;
+  /** Tools, besides the built-in ones, that analysis sessions may also use; the operator answers for what they do. */
+  readonly analysisExtraTools: readonly string[];
   readonly testCommand: string;
   readonly logsDir: string;
   readonly pointBudget: number;
@@ -57,6 +61,7 @@ export const DEFAULT_CONFIG: ChainConfig = {
   backlog: "backlog.md",
   specsDir: "docs/specs",
   analystStagingDir: ".pi/chain/staging",
+  analysisExtraTools: [],
   testCommand: "npm test",
   logsDir: ".pi/chain/logs",
   pointBudget: 6,
@@ -95,6 +100,15 @@ const positiveNumberList = check(
 );
 export const oneOf = (values: readonly string[]): Validator =>
   check((v) => values.includes(v as string), `one of ${values.join(", ")}`);
+/** Tool names that analysis sessions may use: no spaces, and none that would defeat the guard (shells, subagent tools). */
+const toolNameList: Validator = (value, path) => {
+  if (!Array.isArray(value)) return [`${path} must be an array of tool names`];
+  return value.flatMap((name, index) => {
+    const at = `${path}[${index}]`;
+    if (typeof name !== "string" || !/^\S+$/.test(name)) return [`${at} must be a tool name without spaces`];
+    return isForbiddenTool(name) ? [`${at}: ${name} cannot be allowed in analysis sessions: it would defeat the guard`] : [];
+  });
+};
 const boolean = check((v) => typeof v === "boolean", "a boolean");
 
 export const object =
@@ -112,6 +126,7 @@ const CONFIG_SCHEMA: Validator = object({
   backlog: nonEmptyString,
   specsDir: nonEmptyString,
   analystStagingDir: nonEmptyString,
+  analysisExtraTools: toolNameList,
   testCommand: nonEmptyString,
   logsDir: nonEmptyString,
   pointBudget: positiveNumber,

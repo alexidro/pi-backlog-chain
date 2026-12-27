@@ -4,7 +4,6 @@ import {
   ANALYSIS_TITLE,
   addItem,
   analystLockPath,
-  analystToolGate,
   analystWriteDirs,
   checkAnalystWrite,
   checkAnalystWritePath,
@@ -22,9 +21,9 @@ import {
   queuedPromotions,
   updateItem,
   withAnalystLock,
-  withoutDisabledTools,
   type LockOwner,
   type RealPath,
+  type WriteGuardEnv,
 } from "../src/analyst.ts";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import type { ChainPaths } from "../src/files.ts";
@@ -67,44 +66,15 @@ const PROJECT = realpaths({
   "/p/.pi/chain": "/p/.pi/chain",
 });
 
-const check = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath(input, ROOT, ALLOWED, realpath);
+const HOME = "/home/ann";
+const guardEnv = (realpath: RealPath = PROJECT): WriteGuardEnv => ({ realpath, piPaths: { homeDir: HOME, platform: "linux" } });
+const check = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath("write", input, ROOT, ALLOWED, guardEnv(realpath));
+const checkEdit = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath("edit", input, ROOT, ALLOWED, guardEnv(realpath));
 
 describe("session look", () => {
   it("has the analysis title and a yellow status", () => {
     expect(ANALYSIS_TITLE).toBe("π Analysis");
     expect(ANALYSIS_STATUS).toEqual({ text: "backlog analysis", color: "warning" });
-  });
-});
-
-describe("withoutDisabledTools", () => {
-  it("removes bash and the subagent tools, keeping the order of the rest", () => {
-    expect(withoutDisabledTools(["read", "bash", "edit", "subagent", "write", "subagents_enable", "chain_add_item"])).toEqual([
-      "read",
-      "edit",
-      "write",
-      "chain_add_item",
-    ]);
-  });
-});
-
-describe("analystToolGate", () => {
-  it("blocks bash, powershell and the subagent tools", () => {
-    for (const name of ["bash", "powershell", "subagent", "subagents_enable"]) {
-      const gate = analystToolGate(name);
-      expect(gate.kind).toBe("block");
-      if (gate.kind === "block") expect(gate.reason).toContain(name);
-    }
-  });
-
-  it("checks the path of write and edit", () => {
-    expect(analystToolGate("write")).toEqual({ kind: "check_path" });
-    expect(analystToolGate("edit")).toEqual({ kind: "check_path" });
-  });
-
-  it("allows reading tools and the chain tools", () => {
-    for (const name of ["read", "grep", "find", "ls", "chain_add_item", "chain_promote_item"]) {
-      expect(analystToolGate(name)).toEqual({ kind: "allow" });
-    }
   });
 });
 
@@ -117,9 +87,19 @@ describe("checkAnalystWritePath", () => {
     expect(await check(".pi/chain/staging/new/deep/B-01.md")).toEqual({ ok: true, path: "/p/.pi/chain/staging/new/deep/B-01.md" });
   });
 
-  it("drops a leading @ and accepts an absolute path inside an allowed folder", async () => {
-    expect(await check("@docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+  it("accepts an absolute path inside an allowed folder", async () => {
     expect(await check("/p/docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+  });
+
+  it("keeps a leading @ as part of the name, as Pi 1.11 does: @docs/specs is a folder of the project root", async () => {
+    expect(await check("@docs/specs/B-01.md")).toEqual({
+      ok: false,
+      reason: "@docs/specs/B-01.md is outside docs/specs and .pi/chain/staging: analysis sessions write specs and drafts only",
+    });
+    expect((await check("@.pi/chain/staging/B-01.md")).ok).toBe(false);
+    expect((await checkEdit("@docs/specs/A-01.md")).ok).toBe(false);
+    // The @ stays in the name of the file too: docs/specs/@B-01.md is a file in the specs folder.
+    expect(await check("docs/specs/@B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/@B-01.md" });
   });
 
   it("accepts .. that stays inside an allowed folder", async () => {
@@ -141,7 +121,10 @@ describe("checkAnalystWritePath", () => {
     expect((await check("docs/specs/../../src/index.ts")).ok).toBe(false);
     expect(await check("docs/specs/../../../etc/passwd")).toEqual({ ok: false, reason: "docs/specs/../../../etc/passwd is outside the project" });
     expect(await check("/etc/passwd")).toEqual({ ok: false, reason: "/etc/passwd is outside the project" });
-    expect(await check("@/etc/passwd")).toEqual({ ok: false, reason: "@/etc/passwd is outside the project" });
+    expect(await check("@/etc/passwd")).toEqual({
+      ok: false,
+      reason: "@/etc/passwd is outside docs/specs and .pi/chain/staging: analysis sessions write specs and drafts only",
+    });
     expect(await check("..")).toEqual({ ok: false, reason: ".. is outside the project" });
     expect((await check("/p")).ok).toBe(false);
   });
@@ -173,20 +156,68 @@ describe("checkAnalystWritePath", () => {
     expect((await check("docs/specs/B-01.md", nothing)).ok).toBe(false);
   });
 
-  it("refuses ~ and file: forms, which Pi resolves outside the project", async () => {
-    expect((await check("~/notes.md")).ok).toBe(false);
-    expect((await check("~")).ok).toBe(false);
-    expect((await check("file:///p/docs/specs/B-01.md")).ok).toBe(false);
+  it("resolves ~ and file:// as Pi does, then checks the result", async () => {
+    expect(await check("~/notes.md")).toEqual({ ok: false, reason: "~/notes.md is outside the project" });
+    expect(await check("~")).toEqual({ ok: false, reason: "~ is outside the project" });
+    expect(await check("file:///etc/passwd")).toEqual({ ok: false, reason: "file:///etc/passwd is outside the project" });
+    expect(await check("file:///p/docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+    // A relative name that only starts like those forms stays inside the project folder it names.
+    expect((await check("file:docs/specs/B-01.md")).ok).toBe(false);
+    expect(await check("~x/B-01.md")).toEqual({
+      ok: false,
+      reason: "~x/B-01.md is outside docs/specs and .pi/chain/staging: analysis sessions write specs and drafts only",
+    });
   });
 
-  it("turns unicode spaces into plain spaces, as Pi's file tools do", async () => {
-    expect(await check("docs/specs/My\u00A0spec.md")).toEqual({ ok: true, path: "/p/docs/specs/My spec.md" });
+  it("accepts a home folder inside an allowed folder only through the path Pi would write", async () => {
+    const env = { realpath: PROJECT, piPaths: { homeDir: "/p/docs/specs", platform: "linux" as const } };
+    expect(await checkAnalystWritePath("write", "~/B-01.md", ROOT, ALLOWED, env)).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+  });
+
+  it("refuses a malformed file URL: Pi would fail on it, and the guard fails closed", async () => {
+    const result = await check("file://%zz/B-01.md");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("could not be resolved");
+  });
+
+  it("keeps Unicode spaces in the name for write, as Pi does", async () => {
+    expect(await check("docs/specs/My\u00A0spec.md")).toEqual({ ok: true, path: "/p/docs/specs/My\u00A0spec.md" });
+    expect((await check("docs\u00A0specs/B-01.md")).ok).toBe(false);
+  });
+
+  it("checks the file edit touches: the first spelling that exists, as Pi's lookup does", async () => {
+    // Pi's edit looks for a name with a plain space first, and a name with a NBSP after; the one found is edited.
+    const table = realpaths({ "/": "/", "/p": "/p", "/p/docs": "/p/docs", "/p/docs/specs": "/p/docs/specs", "/p/docs/specs/My spec.md": "/p/docs/specs/My spec.md" });
+    expect(await checkEdit("docs/specs/My\u00A0spec.md", table)).toEqual({ ok: true, path: "/p/docs/specs/My spec.md" });
+    // Nothing exists: the path as written is checked (edit then fails by itself).
+    expect(await checkEdit("docs/specs/B-01.md")).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+  });
+
+  it("refuses an edit whose existing spelling is outside the allowed folders", async () => {
+    // The spelling with a curly apostrophe exists outside the specs folder through a link; the written one does not.
+    const table = realpaths({
+      "/": "/",
+      "/p": "/p",
+      "/p/docs": "/p/docs",
+      "/p/docs/specs": "/p/docs/specs",
+      "/p/docs/specs/it\u2019s.md": "/p/README.md",
+    });
+    expect((await checkEdit("docs/specs/it's.md", table)).ok).toBe(false);
+    expect((await check("docs/specs/it's.md", table)).ok).toBe(true);
+  });
+
+  it("fails closed when looking for the file edit touches fails", async () => {
+    const result = await checkEdit("docs/specs/broken");
+    expect(result).toEqual({
+      ok: false,
+      reason: "docs/specs/broken could not be resolved: /p/docs/specs/broken is a symlink to a missing target",
+    });
   });
 });
 
 describe("checkAnalystWrite", () => {
   const write = (input: unknown, state = stateWith({ "A-01": "in_progress", "B-01": "done" }), realpath: RealPath = PROJECT) =>
-    checkAnalystWrite(input, ROOT, CONFIG, state, realpath);
+    checkAnalystWrite("write", input, ROOT, CONFIG, state, guardEnv(realpath));
 
   it("refuses the spec of an in_progress item, pointing to /backlog-chain-note", async () => {
     const result = await write("docs/specs/A-01.md");
@@ -213,6 +244,16 @@ describe("checkAnalystWrite", () => {
 
   it("keeps the folder checks of checkAnalystWritePath", async () => {
     expect(await write("src/index.ts")).toEqual(await check("src/index.ts"));
+  });
+
+  it("protects the spec of an in_progress item against the path forms of edit and write alike", async () => {
+    const inProgress = stateWith({ "A-01": "in_progress" });
+    expect((await checkAnalystWrite("edit", "docs/specs/A-01.md", ROOT, CONFIG, inProgress, guardEnv())).ok).toBe(false);
+    expect((await checkAnalystWrite("edit", "docs/specs/sub/../A-01.md", ROOT, CONFIG, inProgress, guardEnv())).ok).toBe(false);
+    // @docs/specs/A-01.md is a file Pi writes outside the specs folder: refused by the folder rule, not by the state.
+    const result = await checkAnalystWrite("write", "@docs/specs/A-01.md", ROOT, CONFIG, inProgress, guardEnv());
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("is outside docs/specs");
   });
 });
 

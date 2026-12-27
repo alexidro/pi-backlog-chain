@@ -190,10 +190,11 @@ With an empty queue the chain stays alive and starts again by itself when the sp
 
 `/backlog-chain-analysis` (needs an initialized, trusted project) opens a new session marked as an analysis session: title "π Analysis" and a yellow `backlog analysis` footer status. Run it in another terminal while the chain works; it is refused in a session that is running, listening or opening the chain, and the chain commands (`/backlog-chain-start`, `/backlog-chain-next`) are refused inside an analysis session.
 
-- **Restrictions**, from the first turn and after `/reload`: `bash`, `subagent` and `subagents_enable` are disabled, and `write` and `edit` are blocked outside `specsDir` and `analystStagingDir` (paths are resolved, `..`, symlinks and a leading `@` included; anything that cannot be resolved is refused). `/new` or `/resume` opens an ordinary session and leaves analysis mode.
+- **Restrictions**, from the first turn and after `/reload`: only the tools on an allow list are active, and a call to any other tool is refused, also a tool turned on later. The list is `read`, `grep`, `find`, `ls`, `write`, `edit`, the three `chain_*` tools below, the web tools `web_search`, `source_check`, `fetch_content`, `get_search_content` and `web_enable`, `tool_search`, and the names in `analysisExtraTools`. Shells and pi-subagents tools are never allowed. `write` and `edit` are blocked outside `specsDir` and `analystStagingDir`: paths are resolved exactly as Pi's tools resolve them (Pi 1.11 and later keep a leading `@` as part of the name), `..` and symlinks included, and anything that cannot be resolved is refused. `/new` or `/resume` opens an ordinary session and leaves analysis mode.
+- **More tools:** to allow other tools, such as those of another extension, list them in `analysisExtraTools` or pick them in `/backlog-chain-setup` (step by step) and `/backlog-chain-config`. A tool turned on there can do whatever it does, also change files: the chain does not check it. A name that is not installed is ignored with a warning and kept in the file.
 - **Tools**, registered only in analysis sessions: `chain_add_item` and `chain_update_item` validate the spec like the chain does and write it atomically into `specsDir` or `analystStagingDir` (ids starting with `_` are refused). Updating the spec of an item that is `in_progress` is refused, and so is a `write` or `edit` on its spec file (pass the change on with `/backlog-chain-note`). A short-lived `.pi/chain/analyst.lock` keeps two analysis sessions from writing at once.
 - **Promotion:** `chain_promote_item` moves a valid draft from `analystStagingDir` to `specsDir` after you approve it in the session, and refuses an id that already exists. The promotion is committed on its own (`<ID>: add spec`, only that file). While a chain is running it is queued in `.pi/chain/promote-queue/` and applied between two batches, before the next clean-tree check, so it never lands between an item's stage and commit.
-- **Limits:** only `bash`, `powershell`, `subagent` and `subagents_enable` are blocked, and only `write` and `edit` have their paths checked. File-writing tools added by other extensions are not covered. If `specsDir` is ignored by git, the draft is moved without a commit and the tool says so.
+- **Limits:** the paths of `write` and `edit` are the only arguments checked. Renamed web tools are not on the allow list (add them with `analysisExtraTools`). If `specsDir` is ignored by git, the draft is moved without a commit and the tool says so.
 
 ### Verification and commits
 
@@ -255,6 +256,7 @@ The paths (`backlog`, `specsDir`, `analystStagingDir`, `logsDir`) are relative t
 | `specsDir` | `docs/specs` | Item specs with frontmatter |
 | `analystStagingDir` | `.pi/chain/staging` | Where the analyst writes drafts not yet promoted to specs |
 | `testCommand` | `npm test` | Command the extension runs to verify an item |
+| `analysisExtraTools` | `[]` | More tools allowed in analysis sessions; `bash`, `powershell` and pi-subagents tools are rejected (see [Analysis sessions](#analysis-sessions)) |
 | `logsDir` | `.pi/chain/logs` | JSONL logs, one file per chain launch |
 | `pointBudget` | `6` | Maximum points per session, with S = 1, M = 3, L = 8 |
 | `maxHoursPerChain` | `10` | The chain pauses this many hours after you start it |
@@ -292,6 +294,8 @@ The chain runs unattended. Before using it on a project, keep in mind:
 - Use `maxHoursPerChain` and `maxCostPerChain` to limit how long and how much a chain can run. They are checked between batches, and the cost is an estimate from below: set a spending limit on your account too.
 - The launcher keeps restarting an agent that can edit files and run commands, with your permissions, until you stop it. Anyone who can attach to its tmux session (your user, also over SSH) controls that agent.
 - A quota wait makes small paid test calls by itself.
+- Analysis sessions limit which tools the model can call; they are not a sandbox. The guard does not check what a tool in `analysisExtraTools` does. Allowed tools are recognized by name, so an extension that replaces one of them (such as `tool_search`) is trusted, and an extension that rewrites the arguments of a call after the guard has checked it is not detected. `fetch_content` may save files, such as a cloned repository, outside the project.
+- Keep `specsDir` and `analystStagingDir` away from the project root and `.pi/`: an analysis session can write inside them, and writing `.pi/` would let it change its own settings or add code Pi loads.
 
 ## Development
 

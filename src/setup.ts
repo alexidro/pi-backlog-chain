@@ -1,4 +1,5 @@
 import { join, posix } from "node:path";
+import { offerableTools, toggleTool, type InstalledTool, type OfferedTool } from "./analyst-tools.ts";
 import { GENERATED_HEADER } from "./backlog.ts";
 import { GITIGNORE_COMMIT_MESSAGE, type GitignoreCommitResult, type GitignoreGitState } from "./git.ts";
 import { DEFAULT_CONFIG, EXECUTORS, THINKING_LEVELS, isRecord, type ChainConfig } from "./config.ts";
@@ -22,8 +23,11 @@ import { setItemState, type ChainState, type StateResult } from "./state.ts";
 /** A settings file being edited: plain JSON, as it will be written. */
 export type Draft = Readonly<Record<string, unknown>>;
 
-/** How an answer is read: free text, a number, a number or `none`, a comma-separated list of numbers, or a choice. */
-export type AnswerKind = "text" | "number" | "optional_number" | "number_list" | "choice";
+/**
+ * How an answer is read: free text, a number, a number or `none`, a comma-separated list of numbers, a choice, or a
+ * list of tools turned on or off one at a time (`Done` keeps it).
+ */
+export type AnswerKind = "text" | "number" | "optional_number" | "number_list" | "choice" | "tool_list";
 
 export interface Choice {
   readonly label: string;
@@ -38,6 +42,8 @@ export interface QuestionContext {
   readonly models: readonly string[];
   /** Agents the executor reports for the `agents` questions; none when it reports none. */
   readonly agents?: readonly string[];
+  /** The tools Pi has registered, for the `tool_list` question; none when it reports none. */
+  readonly tools?: readonly InstalledTool[];
   /** How the value already in place is labelled: `default` in the setup, `current` in /backlog-chain-config. */
   readonly valueLabel: "default" | "current";
 }
@@ -61,7 +67,7 @@ export interface Question {
   /** Options of a `choice` question. */
   readonly choices?: (context: QuestionContext) => readonly Choice[];
   /** False when the question does not apply to the answers given so far: it is skipped. */
-  readonly applies?: (draft: Draft) => boolean;
+  readonly applies?: (draft: Draft, context: QuestionContext) => boolean;
 }
 
 export interface Questionnaire {
@@ -130,9 +136,11 @@ const BATCHES = "Batches and limits";
 const EXECUTION = "Execution and agents";
 const REVIEW = "Final review";
 const RETRIES = "Watcher and retries";
+const ANALYSIS = "Analysis sessions";
 
 const notDirect = (draft: Draft) => getAt(draft, "executor") !== "direct";
 const discoveredAgents = (context: QuestionContext) => context.agents ?? [];
+const hasOfferedTools = (_draft: Draft, context: QuestionContext) => offerableTools(context.tools ?? []).length > 0;
 const plainChoices = (values: readonly string[]) => () => values.map((value) => ({ label: value, value }));
 
 /** One question per option of `.pi/chain.json`, grouped by topic. */
@@ -373,6 +381,17 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
     ],
     kind: "number",
   },
+  {
+    key: "analysisExtraTools",
+    topic: ANALYSIS,
+    text: "Extra tools: one turned on can do whatever it does, also change files",
+    help: [
+      "Analysis sessions read code and write specs only. [x] is on, [ ] is off.",
+      "Pick a tool to switch it. Shells and agent tools are never offered.",
+    ],
+    kind: "tool_list",
+    applies: hasOfferedTools,
+  },
 ];
 
 /** The project questions, validated with the same rules as `.pi/chain.json` (schema and path rules). */
@@ -456,15 +475,15 @@ export function globalConfigFromDraft(draft: Draft): GlobalConfig {
   return result.config;
 }
 
-const nextApplicable = (questions: readonly Question[], from: number, draft: Draft): number => {
+const nextApplicable = (questions: readonly Question[], from: number, draft: Draft, context: QuestionContext): number => {
   let position = from;
-  while (position < questions.length && !(questions[position]?.applies?.(draft) ?? true)) position++;
+  while (position < questions.length && !(questions[position]?.applies?.(draft, context) ?? true)) position++;
   return position;
 };
 
-export const startQuestionnaire = (questionnaire: Questionnaire, draft: Draft): QuestionnaireState => ({
+export const startQuestionnaire = (questionnaire: Questionnaire, draft: Draft, context: QuestionContext): QuestionnaireState => ({
   draft,
-  position: nextApplicable(questionnaire.questions, 0, draft),
+  position: nextApplicable(questionnaire.questions, 0, draft, context),
 });
 
 export const isFinished = (questionnaire: Questionnaire, state: QuestionnaireState): boolean =>
@@ -475,7 +494,34 @@ export function formatValue(question: Question, value: unknown, context: Questio
   if (value === undefined) return question.unsetLabel ?? "none";
   const choice = question.choices?.(context).find((entry) => entry.value === value);
   if (choice) return choice.label;
-  return Array.isArray(value) ? value.join(", ") : String(value);
+  if (Array.isArray(value)) return value.length === 0 ? "none" : value.join(", ");
+  return String(value);
+}
+
+/** The first option of a `tool_list` question: keeps the tools as they are shown and goes on. */
+export const TOOLS_DONE = "Done";
+
+/** Longest option of the tool list, so it fits a terminal of 80 columns inside Pi's selector. */
+const TOOL_OPTION_WIDTH = 70;
+
+const cut = (text: string, width: number): string => (text.length <= width ? text : `${text.slice(0, Math.max(0, width - 1))}…`);
+
+/** An option of the tool list: the on/off mark, the name and, when it fits, where the tool comes from. */
+function toolOptionLabel(tool: OfferedTool, on: boolean): string {
+  const base = cut(`${on ? "[x]" : "[ ]"} ${tool.name}`, TOOL_OPTION_WIDTH);
+  const room = TOOL_OPTION_WIDTH - base.length - "  ()".length;
+  return tool.origin === "" || room < 4 ? base : `${base}  (${cut(tool.origin, room)})`;
+}
+
+const toolNames = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
+
+/** The options of a `tool_list` question: `Done` first, so Enter keeps the choice, then every offered tool with its mark. */
+function toolListOptions(current: unknown, context: QuestionContext): { label: string; name?: string }[] {
+  const on = new Set(toolNames(current));
+  return [
+    { label: TOOLS_DONE },
+    ...offerableTools(context.tools ?? []).map((tool) => ({ label: toolOptionLabel(tool, on.has(tool.name)), name: tool.name })),
+  ];
 }
 
 /** Options of a choice question: the value in place first, so Enter keeps it, then the other choices. */
@@ -501,6 +547,11 @@ export function promptFor(
     const options = selectOptions(question, current, context);
     return { kind: "select", title: selectTitle(heading, question.help, instruction, error, options.length).join("\n"), options };
   }
+  if (question.kind === "tool_list") {
+    const instruction = `Pick a tool to turn it on or off. ${TOOLS_DONE} keeps the choice.`;
+    const options = toolListOptions(current, context).map((option) => option.label);
+    return { kind: "select", title: selectTitle(heading, question.help, instruction, error, options.length).join("\n"), options };
+  }
   const suggestions = question.suggestions?.(context) ?? [];
   const offered = suggestions.length > 0 ? [`Available: ${suggestions.join(", ")}; or type another name`] : [];
   const shown = `${capitalize(context.valueLabel)}: ${formatValue(question, current, context)}`;
@@ -518,13 +569,23 @@ const toNumber = (text: string): unknown => {
   return text !== "" && Number.isFinite(number) ? number : text;
 };
 
-type Parsed = { readonly keep: true } | { readonly keep: false; readonly value: unknown } | { readonly error: string };
+type Parsed =
+  | { readonly keep: true }
+  | { readonly keep: false; readonly value: unknown }
+  /** A tool of a `tool_list` question turned on or off: the new list; the same question is asked again. */
+  | { readonly toggled: readonly string[] }
+  | { readonly error: string };
 
 function parseAnswer(question: Question, answer: string, current: unknown, context: QuestionContext): Parsed {
   if (question.kind === "choice") {
     if (answer === selectOptions(question, current, context)[0]) return { keep: true };
     const choice = question.choices?.(context).find((entry) => entry.label === answer);
     return choice ? { keep: false, value: choice.value } : { error: "choose one of the options" };
+  }
+  if (question.kind === "tool_list") {
+    if (answer === TOOLS_DONE) return { keep: true };
+    const name = toolListOptions(current, context).find((option) => option.label === answer)?.name;
+    return name === undefined ? { error: "choose one of the options" } : { toggled: toggleTool(toolNames(current), name) };
   }
   const text = answer.trim();
   if (text === "") return { keep: true };
@@ -540,9 +601,16 @@ function parseAnswer(question: Question, answer: string, current: unknown, conte
   }
 }
 
+/** The draft once an answer that is not an error is applied. */
+const draftAfter = (draft: Draft, key: string, parsed: Exclude<Parsed, { readonly error: string }>): Draft => {
+  if ("toggled" in parsed) return setAt(draft, key, parsed.toggled);
+  return parsed.keep ? draft : setAt(draft, key, parsed.value);
+};
+
 /**
  * Applies the operator's answer to the current question. A valid answer moves to the next question that applies;
  * an invalid one keeps the question, with the error, and leaves the draft unchanged. An empty answer keeps the value.
+ * A tool turned on or off updates the list and asks the same question again.
  */
 export function answerQuestion(
   questionnaire: Questionnaire,
@@ -554,10 +622,11 @@ export function answerQuestion(
   if (!question) return state;
   const parsed = parseAnswer(question, answer, getAt(state.draft, question.key), context);
   if ("error" in parsed) return { draft: state.draft, position: state.position, error: parsed.error };
-  const draft = parsed.keep ? state.draft : setAt(state.draft, question.key, parsed.value);
+  const draft = draftAfter(state.draft, question.key, parsed);
   const errors = questionnaire.validate(draft, context);
   if (errors.length > 0) return { draft: state.draft, position: state.position, error: errors.join("; ") };
-  return { draft, position: nextApplicable(questionnaire.questions, state.position + 1, draft) };
+  if ("toggled" in parsed) return { draft, position: state.position };
+  return { draft, position: nextApplicable(questionnaire.questions, state.position + 1, draft, context) };
 }
 
 /** `.pi/chain.json` with every field explicit, in a fixed order. Optional fields that are unset are left out. */
@@ -567,6 +636,7 @@ export function serializeConfig(config: ChainConfig): string {
     backlog: config.backlog,
     specsDir: config.specsDir,
     analystStagingDir: config.analystStagingDir,
+    analysisExtraTools: [...config.analysisExtraTools],
     testCommand: config.testCommand,
     logsDir: config.logsDir,
     pointBudget: config.pointBudget,

@@ -41,6 +41,7 @@ describe("resolveConfig", () => {
       backlog: "BACKLOG.md",
       specsDir: "specs",
       analystStagingDir: "staging",
+      analysisExtraTools: ["db_query", "telegram_message"],
       testCommand: "composer test",
       logsDir: "logs",
       pointBudget: 4,
@@ -116,5 +117,43 @@ describe("resolveConfig", () => {
 
   it.each(["agents", "review", "watcher", "retry"])("rejects a %s value that is not an object", (key) => {
     expect(resolveConfig({ [key]: 3 })).toEqual({ ok: false, errors: [`${key} must be an object`] });
+  });
+});
+
+describe("analysisExtraTools", () => {
+  it("is empty by default", () => {
+    expect(DEFAULT_CONFIG.analysisExtraTools).toEqual([]);
+    expect(resolveConfig({})).toMatchObject({ ok: true, config: { analysisExtraTools: [] } });
+  });
+
+  it("accepts a list of tool names, in the order given", () => {
+    expect(resolveConfig({ analysisExtraTools: ["web_fetch", "db_query"] })).toMatchObject({
+      ok: true,
+      config: { analysisExtraTools: ["web_fetch", "db_query"] },
+    });
+  });
+
+  it.each(["bash", "powershell", "BASH", "subagent", "subagent_workflow", "subagent_resume", "subagents_enable", "contact_supervisor", "structured_output"])(
+    "rejects %s: it would defeat the analysis guard",
+    (name) => {
+      expect(resolveConfig({ analysisExtraTools: ["db_query", name] })).toEqual({
+        ok: false,
+        errors: [`analysisExtraTools[1]: ${name} cannot be allowed in analysis sessions: it would defeat the guard`],
+      });
+    },
+  );
+
+  it.each([[["a b"]], [[""]], [[3]], [[null]], [[" bash"]]])("rejects the entry %j that is not a tool name", (list) => {
+    const result = resolveConfig({ analysisExtraTools: list });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors).toEqual(["analysisExtraTools[0] must be a tool name without spaces"]);
+  });
+
+  it.each(["db_query", 3, null, {}])("rejects a value that is not a list: %j", (value) => {
+    expect(resolveConfig({ analysisExtraTools: value })).toEqual({ ok: false, errors: ["analysisExtraTools must be an array of tool names"] });
+  });
+
+  it("accepts a name that only contains a forbidden word", () => {
+    expect(resolveConfig({ analysisExtraTools: ["bash_history", "agent_subagent"] }).ok).toBe(true);
   });
 });
