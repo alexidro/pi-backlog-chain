@@ -174,10 +174,72 @@ function backlogPathErrors(backlog: string, configDir: string): string[] {
   return [];
 }
 
+/** The names the chain uses for its own files and folders directly under `<configDir>/chain/`. */
+const CHAIN_OWN_NAMES = [
+  "state.json",
+  "lock",
+  "analyst.lock",
+  "heartbeat",
+  "run.json",
+  "stop",
+  "freeze.json",
+  "notes",
+  "verification",
+  "promote-queue",
+  "logs",
+];
+
+/** What the folder rule needs to know: the Pi folder name (`.pi`) and the configured logs folder, which the chain also writes. */
+export interface FolderRule {
+  readonly configDir: string;
+  readonly logsDir: string;
+}
+
+/** The segments of a project-relative path, lower-cased: `.pi`, `.git` and the chain names match in any case, as on a case-insensitive disk. */
+function lowerSegments(path: string): string[] {
+  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "");
+  return normalized === "." ? [] : normalized.toLowerCase().split("/");
+}
+
+/** The folder directly under `<configDir>/chain/` that holds the configured `logsDir`, lower-cased, or null when it is elsewhere. */
+function logsFolderName(rule: FolderRule): string | null {
+  const [first, second, third] = lowerSegments(rule.logsDir);
+  return first === rule.configDir.toLowerCase() && second === "chain" ? (third ?? null) : null;
+}
+
+/**
+ * Why a project-relative folder (`/` or `\` separators, any case) may not hold what analysis sessions write, or null
+ * when it may. Refused: the project root, anything in `<configDir>/` (Pi loads its settings and code from there) or in
+ * a `.git/` folder at any depth (git runs hooks from there), except a subfolder of `<configDir>/chain/` the chain
+ * does not use for its own files, such as the default `<configDir>/chain/staging`. The shared rule of the config
+ * check and the write guard.
+ */
+export function folderRefusal(folder: string, rule: FolderRule): string | null {
+  const segments = lowerSegments(folder);
+  const [first, second, third] = segments;
+  const configDir = rule.configDir;
+  if (first === undefined) return `it is the project root, which holds ${configDir}/ and .git/`;
+  if (segments.includes(".git")) return "git keeps its settings and hooks (code it runs) in a .git/ folder";
+  if (first !== configDir.toLowerCase()) return null;
+  if (second !== "chain") return `Pi loads its settings and code from ${configDir}/`;
+  if (third === undefined || CHAIN_OWN_NAMES.includes(third)) return `the chain keeps its own files in ${configDir}/chain/`;
+  return third === logsFolderName(rule) ? `the chain writes its logs there (logsDir is ${rule.logsDir})` : null;
+}
+
+/** An error for each of `specsDir` and `analystStagingDir` that lies inside the project and that the folder rule refuses. */
+function reachErrors(config: ChainConfig, configDir: string): string[] {
+  const rule: FolderRule = { configDir, logsDir: config.logsDir };
+  return (["specsDir", "analystStagingDir"] as const).flatMap((key) => {
+    const reason = isInsideProject(config[key]) ? folderRefusal(config[key], rule) : null;
+    return reason === null ? [] : [`${key} "${config[key]}" is refused: analysis sessions write in it, and ${reason}`];
+  });
+}
+
 function projectPathErrors(config: ChainConfig, configDir: string): string[] {
   const outside = PROJECT_PATH_KEYS.filter((key) => !isInsideProject(config[key]));
   const errors = outside.map((key) => `${key} must be a relative path inside the project`);
-  return outside.includes("backlog") ? errors : [...backlogPathErrors(config.backlog, configDir), ...errors];
+  const backlogErrors = outside.includes("backlog") ? [] : backlogPathErrors(config.backlog, configDir);
+  return [...backlogErrors, ...errors, ...reachErrors(config, configDir)];
 }
 
 /**

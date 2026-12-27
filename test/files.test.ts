@@ -3,6 +3,7 @@ import { DEFAULT_CONFIG } from "../src/config.ts";
 import {
   NOT_INITIALIZED_MESSAGE,
   checkConfig,
+  folderRefusal,
   isInitialized,
   isSpecFileName,
   loadChain,
@@ -225,6 +226,131 @@ describe("checkConfig", () => {
       errors: ["backlog must not overwrite the chain's own files (.pi/chain.json, .pi/chain/)"],
     });
     expect(checkConfig(undefined, ".pi")).toEqual({ ok: false, errors: ["config must be a JSON object"] });
+  });
+});
+
+describe("checkConfig: folders that reach Pi's or git's own files", () => {
+  const ROOT_REASON = "it is the project root, which holds .pi/ and .git/";
+  const PI_REASON = "Pi loads its settings and code from .pi/";
+  const CHAIN_REASON = "the chain keeps its own files in .pi/chain/";
+  const GIT_REASON = "git keeps its settings and hooks (code it runs) in a .git/ folder";
+  const refused = (key: string, value: string, reason: string) =>
+    `${key} "${value.replace(/\\/g, "/")}" is refused: analysis sessions write in it, and ${reason}`;
+
+  const REFUSED: readonly (readonly [string, string])[] = [
+    [".", ROOT_REASON],
+    ["./", ROOT_REASON],
+    ["docs/..", ROOT_REASON],
+    [".pi", PI_REASON],
+    [".pi/", PI_REASON],
+    ["./.pi", PI_REASON],
+    ["docs/../.pi", PI_REASON],
+    [".pi\\", PI_REASON],
+    [".pi/extensions", PI_REASON],
+    [".pi/extensions/mine", PI_REASON],
+    [".pi/chain.json", PI_REASON],
+    [".pi/skills", PI_REASON],
+    [".PI", PI_REASON],
+    [".Pi/Extensions", PI_REASON],
+    [".pi/chain", CHAIN_REASON],
+    [".pi/chain/", CHAIN_REASON],
+    [".pi//chain", CHAIN_REASON],
+    [".pi\\chain", CHAIN_REASON],
+    [".PI/CHAIN", CHAIN_REASON],
+    [".pi/chain/state.json", CHAIN_REASON],
+    [".pi/chain/lock", CHAIN_REASON],
+    [".pi/chain/analyst.lock", CHAIN_REASON],
+    [".pi/chain/heartbeat", CHAIN_REASON],
+    [".pi/chain/run.json", CHAIN_REASON],
+    [".pi/chain/stop", CHAIN_REASON],
+    [".pi/chain/freeze.json", CHAIN_REASON],
+    [".pi/chain/notes", CHAIN_REASON],
+    [".pi/chain/notes/sub", CHAIN_REASON],
+    [".pi/chain/verification", CHAIN_REASON],
+    [".pi/chain/promote-queue", CHAIN_REASON],
+    [".pi/chain/logs", CHAIN_REASON],
+    [".pi/chain/logs/2026", CHAIN_REASON],
+    [".pi/chain/Notes", CHAIN_REASON],
+    [".pi/chain/staging/../notes", CHAIN_REASON],
+    [".git", GIT_REASON],
+    [".git/", GIT_REASON],
+    [".git/hooks", GIT_REASON],
+    [".GIT/hooks", GIT_REASON],
+    ["docs/../.git/hooks", GIT_REASON],
+    ["docs/.git", GIT_REASON],
+    ["docs/.git/hooks", GIT_REASON],
+    ["tools/lib/.git/hooks", GIT_REASON],
+    ["docs/.GIT/hooks", GIT_REASON],
+    [".pi/chain/staging/.git", GIT_REASON],
+  ];
+
+  it.each(REFUSED)("refuses specsDir %s", (value, reason) => {
+    expect(checkConfig({ specsDir: value }, ".pi")).toEqual({ ok: false, errors: [refused("specsDir", value, reason)] });
+  });
+
+  it.each(REFUSED)("refuses analystStagingDir %s", (value, reason) => {
+    expect(checkConfig({ analystStagingDir: value }, ".pi")).toEqual({
+      ok: false,
+      errors: [refused("analystStagingDir", value, reason)],
+    });
+  });
+
+  it("reports both folders at once", () => {
+    const result = checkConfig({ specsDir: ".", analystStagingDir: ".pi" }, ".pi");
+
+    expect(result).toEqual({
+      ok: false,
+      errors: [refused("specsDir", ".", ROOT_REASON), refused("analystStagingDir", ".pi", PI_REASON)],
+    });
+  });
+
+  it.each(["docs/specs", "specs", "docs", ".pi/chain/staging", ".pi/chain/staging/", ".pi/chain/drafts", ".pi/chain/staging/sub", "docs/.pi", ".piece", ".github", ".gitignore-dir", "chain/staging", "docs/.gitlab", "docs/x.git"])(
+    "accepts the folder %s",
+    (value) => {
+      expect(checkConfig({ specsDir: value, analystStagingDir: value }, ".pi")).toMatchObject({ ok: true });
+    },
+  );
+
+  it("accepts the defaults", () => {
+    expect(checkConfig({}, ".pi")).toEqual({ ok: true, config: DEFAULT_CONFIG });
+  });
+
+  it("uses the Pi folder name it is given", () => {
+    expect(checkConfig({ specsDir: ".agent" }, ".agent")).toMatchObject({ ok: false });
+    expect(checkConfig({ specsDir: ".pi" }, ".agent")).toMatchObject({ ok: true });
+  });
+
+  it("treats a logs folder under .pi/chain as one of the chain's own folders", () => {
+    const reason = "the chain writes its logs there (logsDir is .pi/chain/mylogs/run)";
+    expect(checkConfig({ logsDir: ".pi/chain/mylogs/run", analystStagingDir: ".pi/chain/mylogs/drafts" }, ".pi")).toEqual({
+      ok: false,
+      errors: [refused("analystStagingDir", ".pi/chain/mylogs/drafts", reason)],
+    });
+    expect(checkConfig({ logsDir: ".pi/chain/mylogs", specsDir: ".pi/chain/mylogs" }, ".pi")).toMatchObject({ ok: false });
+    expect(checkConfig({ logsDir: "logs", specsDir: ".pi/chain/mylogs" }, ".pi")).toMatchObject({ ok: true });
+  });
+
+  it("leaves the path errors alone: a folder outside the project gets no second error", () => {
+    expect(checkConfig({ specsDir: "../x" }, ".pi")).toEqual({
+      ok: false,
+      errors: ["specsDir must be a relative path inside the project"],
+    });
+  });
+
+  it("is reported when chain.json is loaded", async () => {
+    const { fs } = memoryFs({ [CONFIG]: JSON.stringify({ specsDir: "." }) });
+
+    expect(await loadConfig(fs, paths)).toEqual({ kind: "config_error", errors: [refused("specsDir", ".", ROOT_REASON)] });
+  });
+});
+
+describe("folderRefusal", () => {
+  const rule = { configDir: ".pi", logsDir: ".pi/chain/logs" };
+
+  it("is null for a folder that passes and a reason for one that does not", () => {
+    expect(folderRefusal("docs/specs", rule)).toBeNull();
+    expect(folderRefusal(".pi/chain/staging", rule)).toBeNull();
+    expect(folderRefusal(".pi/extensions", rule)).toBe("Pi loads its settings and code from .pi/");
   });
 });
 

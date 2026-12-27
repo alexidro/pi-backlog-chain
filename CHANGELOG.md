@@ -33,6 +33,7 @@ All notable changes to this package are documented here. Pi shows the entries ne
 - Reports after a stop: once the chain has stopped because of an error (failed verification step, files left after a commit, state not written after a commit), later `chain_report` calls from the same session are refused before any git or state work, with a message telling the agent to end its turn. The stop is cleared by `/backlog-chain-start`; an Escape pause does not count as a stop.
 
 - `analysisExtraTools` in `.pi/chain.json` (and in `/backlog-chain-setup` and `/backlog-chain-config`): more tools allowed in analysis sessions.
+- `specsDir` and `analystStagingDir` can no longer be the project root, `.pi/` (except a subfolder of `.pi/chain/` the chain does not use, such as the default staging folder) or a `.git` folder: the config file, the setup and the config dialogs refuse them and say why. In analysis sessions `write` and `edit` are also blocked in `.pi/` and `.git` folders when a link leads there.
 
 ### Changed
 

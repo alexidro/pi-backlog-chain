@@ -1,7 +1,7 @@
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { PathCheckedTool } from "./analyst-tools.ts";
 import type { ChainConfig } from "./config.ts";
-import { hasErrorCode, isSpecFileName, writeAtomic, type ChainPaths, type FileSystem } from "./files.ts";
+import { folderRefusal, hasErrorCode, isSpecFileName, writeAtomic, type ChainPaths, type FileSystem, type FolderRule } from "./files.ts";
 import { commitSingleFile, isIgnoredByGit, type GitExec } from "./git.ts";
 import { isValidId, parseItem } from "./item.ts";
 import { acquireLock, releaseLock } from "./lock.ts";
@@ -71,9 +71,11 @@ export const analystWriteDirs = (config: Pick<ChainConfig, "specsDir" | "analyst
   config.analystStagingDir,
 ];
 
-/** What the write guard asks of the machine: real paths, and the home folder and platform Pi resolves paths with. */
+/** What the write guard asks of the machine: real paths, the project's Pi folder name, and the home folder and platform Pi resolves paths with. */
 export interface WriteGuardEnv {
   readonly realpath: RealPath;
+  /** The project's Pi folder name (`.pi`). */
+  readonly configDir: string;
   readonly piPaths: PiPathEnv;
 }
 
@@ -90,11 +92,107 @@ async function touchedPath(tool: PathCheckedTool, input: string, root: string, e
   return candidates[0] ?? resolvePiPath(input, root, env.piPaths);
 }
 
+/** True when `child` is `parent` or inside it; both absolute. */
+const isInsideOrEqual = (parent: string, child: string): boolean => child === parent || isStrictlyInside(parent, child);
+
+/** `path` relative to `root`, with `/`, or null when it is not inside `root` or equal to it. */
+function relativeInside(root: string, path: string): string | null {
+  if (!isInsideOrEqual(root, path)) return null;
+  return relative(root, path).split(sep).join("/") || ".";
+}
+
+/** The real locations of the project and of the two folders the guard protects; each may be a link elsewhere. */
+interface RealPlaces {
+  readonly root: string;
+  readonly pi: string;
+  readonly git: string;
+}
+
+async function realPlacesOf(root: string, env: WriteGuardEnv): Promise<RealPlaces> {
+  return {
+    root: await realPathOf(root, env.realpath),
+    pi: await realPathOf(resolve(root, env.configDir), env.realpath),
+    git: await realPathOf(resolve(root, ".git"), env.realpath),
+  };
+}
+
+/** `path` with the trailing dots and spaces of each part dropped on Windows, which ignores them: `.git.` names `.git`. */
+function withoutWindowsTails(path: string, platform: NodeJS.Platform): string {
+  if (platform !== "win32") return path;
+  return path
+    .split(/[\\/]/)
+    .map((part) => (part === "." || part === ".." ? part : part.replace(/[. ]+$/, "")))
+    .join("/");
+}
+
+/** True when a part of the project-relative `path`, at any depth and in any case, is `.git`. */
+const hasGitPart = (path: string, platform: NodeJS.Platform): boolean =>
+  withoutWindowsTails(path, platform)
+    .toLowerCase()
+    .split(/[\\/]/)
+    .includes(".git");
+
+/** An allowed folder at its real location; `refusal` says why analysis sessions may not write in it, or is null. */
+interface RealAllowedDir {
+  readonly real: string;
+  readonly refusal: string | null;
+}
+
+/**
+ * Why a folder at real location `real` fails the folder rule (`folderRefusal`), or null. A folder inside the real Pi
+ * folder or the real `.git/` (each may be a link) is judged by the name it has under `<configDir>/` or `.git/`; one
+ * that holds them, the project root or a folder above it is refused; any other folder of the project is judged by its
+ * path from the project root.
+ */
+function realFolderRefusal(real: string, places: RealPlaces, rule: FolderRule, platform: NodeJS.Platform): string | null {
+  const judge = (path: string) => folderRefusal(withoutWindowsTails(path, platform), rule);
+  const inPi = relativeInside(places.pi, real);
+  if (inPi !== null) return judge(`${rule.configDir}/${inPi}`);
+  const inGit = relativeInside(places.git, real);
+  if (inGit !== null) return judge(`.git/${inGit}`);
+  if ([places.root, places.pi, places.git].some((place) => isInsideOrEqual(real, place))) {
+    return `it contains the project's ${rule.configDir}/ and .git/ folders`;
+  }
+  const inProject = relativeInside(places.root, real);
+  return inProject === null ? null : judge(inProject);
+}
+
+/** The folder rule applied to an allowed folder as configured and at its real location (a link can lead anywhere). */
+async function inspectAllowedDir(dir: string, root: string, places: RealPlaces, rule: FolderRule, env: WriteGuardEnv): Promise<RealAllowedDir> {
+  const real = await realPathOf(resolve(root, dir), env.realpath);
+  const refused = (via: string, reason: string) => ({
+    real,
+    refusal: `${dir}${via} is refused: analysis sessions write in it, and ${reason}`,
+  });
+  const configured = folderRefusal(withoutWindowsTails(dir, env.piPaths.platform), rule);
+  if (configured !== null) return refused("", configured);
+  const reason = realFolderRefusal(real, places, rule, env.piPaths.platform);
+  return reason === null ? { real, refusal: null } : refused(real === resolve(root, dir) ? "" : ` (a link to ${real})`, reason);
+}
+
+/** True when a real path lies in the real Pi folder or the real `.git/`, or has the name of either at the project's top (any case). */
+function isInPiOrGit(places: RealPlaces, real: string, env: WriteGuardEnv): boolean {
+  if (isInsideOrEqual(places.pi, real) || isInsideOrEqual(places.git, real)) return true;
+  const inProject = relativeInside(places.root, real);
+  const first = inProject === null ? undefined : withoutWindowsTails(inProject, env.piPaths.platform).split("/")[0]?.toLowerCase();
+  return first === env.configDir.toLowerCase() || first === ".git";
+}
+
+/** Why a write at real path `real` inside the allowed folder `dir` is refused, or null: `dir` fails the rule, or the write is in a `.git` folder below it. */
+function writeRefusal(dir: RealAllowedDir, real: string, input: string, platform: NodeJS.Platform): string | null {
+  if (dir.refusal !== null) return `${input}: ${dir.refusal}`;
+  const below = relative(dir.real, real);
+  return hasGitPart(below, platform) ? `${input} is in a .git folder: git runs code from there, so analysis sessions never write in it` : null;
+}
+
 /**
  * Checks the `path` argument of a `write` or `edit` call in an analysis session, resolved exactly as that Pi tool does
  * (`~` and `file://` as Pi does, a leading `@` or a Unicode space left in the name, relative to the project root).
  * Accepted only when its real path, symlinks resolved through the nearest existing parent, is inside one of
- * `allowedDirs` (relative to `root`). Anything that cannot be resolved is refused: a missing or non-string path, a path
+ * `allowedDirs` (relative to `root`) and that folder passes the folder rule (`folderRefusal`) both as configured and at
+ * its real location. A write whose real path is in the Pi folder or in `.git/` is refused unless it is inside such a
+ * folder (the default staging folder is in `<configDir>/chain/`). `logsDir` is the configured logs folder, which the
+ * rule treats as the chain's own. Anything that cannot be resolved is refused: a missing or non-string path, a path
  * outside the project, a resolution error.
  */
 export async function checkAnalystWritePath(
@@ -102,6 +200,7 @@ export async function checkAnalystWritePath(
   input: unknown,
   root: string,
   allowedDirs: readonly string[],
+  logsDir: string,
   env: WriteGuardEnv,
 ): Promise<PathCheck> {
   if (typeof input !== "string" || input.trim() === "") return { ok: false, reason: "the path is missing" };
@@ -118,8 +217,18 @@ export async function checkAnalystWritePath(
   if (!isStrictlyInside(root, absolute)) return { ok: false, reason: `${input} is outside the project` };
   try {
     const real = await realPathOf(absolute, env.realpath);
-    for (const dir of allowedDirs) {
-      if (isStrictlyInside(await realPathOf(resolve(root, dir), env.realpath), real)) return { ok: true, path: real };
+    const places = await realPlacesOf(root, env);
+    const rule: FolderRule = { configDir: env.configDir, logsDir };
+    const dirs = await Promise.all(allowedDirs.map((dir) => inspectAllowedDir(dir, root, places, rule, env)));
+    let refused: string | null = null;
+    for (const dir of dirs.filter((candidate) => isStrictlyInside(candidate.real, real))) {
+      const reason = writeRefusal(dir, real, input, env.piPaths.platform);
+      if (reason === null) return { ok: true, path: real };
+      refused ??= reason;
+    }
+    if (refused !== null) return { ok: false, reason: refused };
+    if (isInPiOrGit(places, real, env)) {
+      return { ok: false, reason: `${input} is in ${env.configDir}/ or .git/: analysis sessions never write there, except in their own folders` };
     }
   } catch (error) {
     return unresolved(error);
@@ -140,11 +249,11 @@ export async function checkAnalystWrite(
   tool: PathCheckedTool,
   input: unknown,
   root: string,
-  config: Pick<ChainConfig, "specsDir" | "analystStagingDir">,
+  config: Pick<ChainConfig, "specsDir" | "analystStagingDir" | "logsDir">,
   state: ChainState,
   env: WriteGuardEnv,
 ): Promise<PathCheck> {
-  const checked = await checkAnalystWritePath(tool, input, root, analystWriteDirs(config), env);
+  const checked = await checkAnalystWritePath(tool, input, root, analystWriteDirs(config), config.logsDir, env);
   if (!checked.ok) return checked;
   let specsDir: string;
   try {

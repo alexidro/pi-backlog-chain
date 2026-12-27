@@ -502,6 +502,7 @@ const lockOwner: LockOwner = { pid: process.pid, now, isAlive: isProcessAlive };
 /** What the analysis write guard needs of the machine: real paths, and the home folder and platform Pi resolves with. */
 const writeGuardEnv: WriteGuardEnv = {
   realpath: nodeRealPath(fsp),
+  configDir: CONFIG_DIR_NAME,
   piPaths: { homeDir: homedir(), platform: process.platform },
 };
 

@@ -32,7 +32,7 @@ import { fakeGit, memoryFs, stateWith } from "./helpers.ts";
 
 const ROOT = "/p";
 const PATHS: ChainPaths = { root: ROOT, configDir: ".pi" };
-const CONFIG = { specsDir: "docs/specs", analystStagingDir: ".pi/chain/staging" };
+const CONFIG = { specsDir: "docs/specs", analystStagingDir: ".pi/chain/staging", logsDir: ".pi/chain/logs" };
 const ALLOWED = analystWriteDirs(CONFIG);
 const SPEC = "---\nsize: S\narea: core\n---\n\n# A-01: Something\n";
 const OTHER_SPEC = "---\nsize: M\n---\n\n# A-01: Something else\n";
@@ -67,9 +67,9 @@ const PROJECT = realpaths({
 });
 
 const HOME = "/home/ann";
-const guardEnv = (realpath: RealPath = PROJECT): WriteGuardEnv => ({ realpath, piPaths: { homeDir: HOME, platform: "linux" } });
-const check = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath("write", input, ROOT, ALLOWED, guardEnv(realpath));
-const checkEdit = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath("edit", input, ROOT, ALLOWED, guardEnv(realpath));
+const guardEnv = (realpath: RealPath = PROJECT): WriteGuardEnv => ({ realpath, configDir: ".pi", piPaths: { homeDir: HOME, platform: "linux" } });
+const check = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath("write", input, ROOT, ALLOWED, CONFIG.logsDir, guardEnv(realpath));
+const checkEdit = (input: unknown, realpath: RealPath = PROJECT) => checkAnalystWritePath("edit", input, ROOT, ALLOWED, CONFIG.logsDir, guardEnv(realpath));
 
 describe("session look", () => {
   it("has the analysis title and a yellow status", () => {
@@ -170,8 +170,8 @@ describe("checkAnalystWritePath", () => {
   });
 
   it("accepts a home folder inside an allowed folder only through the path Pi would write", async () => {
-    const env = { realpath: PROJECT, piPaths: { homeDir: "/p/docs/specs", platform: "linux" as const } };
-    expect(await checkAnalystWritePath("write", "~/B-01.md", ROOT, ALLOWED, env)).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
+    const env = { ...guardEnv(), piPaths: { homeDir: "/p/docs/specs", platform: "linux" as const } };
+    expect(await checkAnalystWritePath("write", "~/B-01.md", ROOT, ALLOWED, CONFIG.logsDir, env)).toEqual({ ok: true, path: "/p/docs/specs/B-01.md" });
   });
 
   it("refuses a malformed file URL: Pi would fail on it, and the guard fails closed", async () => {
@@ -215,6 +215,201 @@ describe("checkAnalystWritePath", () => {
   });
 });
 
+describe("checkAnalystWritePath: Pi's and git's own files", () => {
+  const SETTLED = {
+    "/": "/",
+    "/p": "/p",
+    "/p/docs": "/p/docs",
+    "/p/docs/specs": "/p/docs/specs",
+    "/p/.pi": "/p/.pi",
+    "/p/.pi/chain": "/p/.pi/chain",
+    "/p/.pi/chain/staging": "/p/.pi/chain/staging",
+    "/p/.pi/chain.json": "/p/.pi/chain.json",
+    "/p/.git": "/p/.git",
+  };
+  const run = (input: string, dirs: readonly string[], table: Readonly<Record<string, string | Error>> = SETTLED, logsDir = ".pi/chain/logs") =>
+    checkAnalystWritePath("write", input, ROOT, dirs, logsDir, guardEnv(realpaths(table)));
+
+  it("accepts the default staging folder and a folder under .pi/chain the chain does not use", async () => {
+    expect(await run(".pi/chain/staging/B-01.md", ALLOWED)).toEqual({ ok: true, path: "/p/.pi/chain/staging/B-01.md" });
+    expect(await run(".pi/chain/drafts/B-01.md", ["docs/specs", ".pi/chain/drafts"])).toEqual({ ok: true, path: "/p/.pi/chain/drafts/B-01.md" });
+  });
+
+  it("refuses .pi and .git files outside the allowed folders, in any case", async () => {
+    for (const path of [".pi/chain.json", ".pi/extensions/x.ts", ".pi/chain/state.json", ".git/hooks/pre-commit", ".GIT/config", ".PI/chain.json"]) {
+      expect((await run(path, ALLOWED)).ok, path).toBe(false);
+    }
+    expect(await run(".pi/chain.json", ALLOWED)).toEqual({
+      ok: false,
+      reason: ".pi/chain.json is in .pi/ or .git/: analysis sessions never write there, except in their own folders",
+    });
+  });
+
+  it.each([
+    [".", "it is the project root"],
+    [".pi", "Pi loads its settings and code from .pi/"],
+    [".pi/chain", "the chain keeps its own files in .pi/chain/"],
+    [".pi/chain/notes", "the chain keeps its own files in .pi/chain/"],
+    [".git/hooks", "git keeps its settings and hooks"],
+  ])("refuses an allowed folder %s itself, as a second line behind the config check", async (dir, why) => {
+    const result = await run(`${dir}/chain.json`, ["docs/specs", dir]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain(`${dir} is refused: analysis sessions write in it, and ${why}`);
+  });
+
+  it("refuses an allowed folder that is a link into .pi, and what is written through it", async () => {
+    const linked = { ...SETTLED, "/p/docs/specs": "/p/.pi" };
+    const result = await run("docs/specs/chain.json", ALLOWED, linked);
+    expect(result).toEqual({
+      ok: false,
+      reason:
+        "docs/specs/chain.json: docs/specs (a link to /p/.pi) is refused: analysis sessions write in it, and Pi loads its settings and code from .pi/",
+    });
+    expect((await run("docs/specs/extensions/x.ts", ALLOWED, linked)).ok).toBe(false);
+  });
+
+  it("refuses allowed folders that are links into .git, into the chain's own files, or to the project root or above", async () => {
+    for (const target of ["/p/.git", "/p/.git/hooks", "/p/.pi/extensions", "/p/.pi/chain", "/p/.pi/chain/notes", "/p", "/", "/p/.PI"]) {
+      const linked = { ...SETTLED, "/p/docs/specs": target };
+      expect((await run("docs/specs/x", ALLOWED, linked)).ok, target).toBe(false);
+    }
+  });
+
+  it("accepts a link from an allowed folder to a folder of the project that is not special", async () => {
+    const linked = { ...SETTLED, "/p/docs/specs": "/p/docs/real" };
+    expect(await run("docs/specs/B-01.md", ALLOWED, linked)).toEqual({ ok: true, path: "/p/docs/real/B-01.md" });
+  });
+
+  it("accepts a staging folder under .pi/chain that is a link into another folder under .pi/chain only when that passes too", async () => {
+    const okLink = { ...SETTLED, "/p/.pi/chain/staging": "/p/.pi/chain/drafts" };
+    expect(await run(".pi/chain/staging/B-01.md", ALLOWED, okLink)).toEqual({ ok: true, path: "/p/.pi/chain/drafts/B-01.md" });
+    const badLink = { ...SETTLED, "/p/.pi/chain/staging": "/p/.pi/extensions" };
+    expect((await run(".pi/chain/staging/B-01.md", ALLOWED, badLink)).ok).toBe(false);
+  });
+
+  it("refuses a link inside an allowed folder that leads into .pi or .git", async () => {
+    const linked = { ...SETTLED, "/p/docs/specs/pi": "/p/.pi", "/p/docs/specs/git": "/p/.git" };
+    expect((await run("docs/specs/pi/chain.json", ALLOWED, linked)).ok).toBe(false);
+    expect((await run("docs/specs/git/hooks/pre-commit", ALLOWED, linked)).ok).toBe(false);
+  });
+
+  it("compares real paths when the project root is itself a link", async () => {
+    const table = {
+      "/": "/",
+      "/p": "/real/p",
+      "/real": "/real",
+      "/real/p": "/real/p",
+      "/p/docs": "/real/p/docs",
+      "/p/docs/specs": "/real/p/.pi",
+      "/p/.pi": "/real/p/.pi",
+      "/real/p/.pi": "/real/p/.pi",
+    };
+    expect((await run("docs/specs/chain.json", ALLOWED, table)).ok).toBe(false);
+    const fine = { ...table, "/p/docs/specs": "/real/p/docs/specs" };
+    expect(await run("docs/specs/B-01.md", ALLOWED, fine)).toEqual({ ok: true, path: "/real/p/docs/specs/B-01.md" });
+  });
+
+  it("refuses a write into a .git folder below an allowed folder, in any case", async () => {
+    for (const path of ["docs/specs/.git/config", "docs/specs/.git/HEAD", "docs/specs/.GIT/hooks/pre-commit", "docs/specs/a/.git/hooks/x", ".pi/chain/staging/.git/config"]) {
+      const result = await run(path, ALLOWED);
+      expect(result, path).toEqual({
+        ok: false,
+        reason: `${path} is in a .git folder: git runs code from there, so analysis sessions never write in it`,
+      });
+    }
+    expect((await run("docs/specs/.gitignore", ALLOWED)).ok).toBe(true);
+  });
+
+  it("refuses allowed folders with a .git part at any depth", async () => {
+    for (const dir of ["docs/.git", "tools/lib/.git/hooks", "docs/.GIT"]) {
+      const result = await run(`${dir}/x`, ["docs/specs", dir]);
+      expect(result.ok, dir).toBe(false);
+      if (!result.ok) expect(result.reason).toContain(`${dir} is refused: analysis sessions write in it, and git keeps its settings`);
+    }
+  });
+
+  it("refuses a link inside an allowed folder to a .git folder below the project", async () => {
+    const linked = { ...SETTLED, "/p/docs/specs/mirror": "/p/vendor/.git" };
+    expect((await run("docs/specs/mirror/hooks/pre-commit", ALLOWED, linked)).ok).toBe(false);
+  });
+
+  it("does not refuse a write because folders above the project are called .git or .pi", async () => {
+    const table = Object.fromEntries(["/", "/.git", "/.git/work", "/.git/work/p", "/.git/work/p/docs", "/.git/work/p/docs/specs"].map((path) => [path, path]));
+    const result = await checkAnalystWritePath("write", "docs/specs/B-01.md", "/.git/work/p", ALLOWED, ".pi/chain/logs", guardEnv(realpaths(table)));
+    expect(result).toEqual({ ok: true, path: "/.git/work/p/docs/specs/B-01.md" });
+    const piAbove = { ...table, "/.pi": "/.pi", "/.git/work/p/.pi": "/.git/work/p/.pi" };
+    const staging = await checkAnalystWritePath("write", ".pi/chain/staging/B-01.md", "/.git/work/p", ALLOWED, ".pi/chain/logs", guardEnv(realpaths(piAbove)));
+    expect(staging.ok).toBe(true);
+  });
+
+  it("strips trailing dots and spaces from names on Windows, which ignores them", async () => {
+    const windows = { ...guardEnv(realpaths(SETTLED)), piPaths: { homeDir: HOME, platform: "win32" as const } };
+    const win = (input: string, dirs: readonly string[]) => checkAnalystWritePath("write", input, ROOT, dirs, ".pi/chain/logs", windows);
+    expect((await win("docs/specs/.git./hooks/x", ALLOWED)).ok).toBe(false);
+    expect((await win("docs/specs/.git /config", ALLOWED)).ok).toBe(false);
+    expect((await win("docs/.git./x", ["docs/specs", "docs/.git."])).ok).toBe(false);
+    expect((await run("docs/specs/.git./x", ALLOWED)).ok).toBe(true);
+  });
+
+  describe("when .pi or .git is a link", () => {
+    const LINKED = {
+      "/": "/",
+      "/p": "/p",
+      "/p/config": "/p/config",
+      "/p/config/pi": "/p/config/pi",
+      "/p/config/pi/chain": "/p/config/pi/chain",
+      "/p/config/pi/chain/staging": "/p/config/pi/chain/staging",
+      "/p/.pi": "/p/config/pi",
+      "/p/.pi/chain": "/p/config/pi/chain",
+      "/p/.pi/chain/staging": "/p/config/pi/chain/staging",
+      "/p/docs": "/p/docs",
+      "/p/docs/specs": "/p/docs/specs",
+    };
+
+    it("refuses a specs folder that holds the real Pi folder, and what is written in it", async () => {
+      for (const path of ["config/pi/extensions/x.ts", "config/pi/chain.json", "config/pi/settings.json", "config/other.md"]) {
+        const result = await run(path, ["config", ".pi/chain/staging"], LINKED);
+        expect(result.ok, path).toBe(false);
+        if (!result.ok) expect(result.reason).toContain("config is refused: analysis sessions write in it, and it contains the project's .pi/ and .git/ folders");
+      }
+    });
+
+    it("refuses a write into the real Pi folder through its other name", async () => {
+      const result = await run("config/pi/extensions/x.ts", ALLOWED, LINKED);
+      expect(result).toEqual({
+        ok: false,
+        reason: "config/pi/extensions/x.ts is in .pi/ or .git/: analysis sessions never write there, except in their own folders",
+      });
+      expect((await run(".pi/chain.json", ALLOWED, LINKED)).ok).toBe(false);
+    });
+
+    it("refuses a folder inside the real Pi folder that the folder rule refuses", async () => {
+      const result = await run("config/pi/extensions/x.ts", ["docs/specs", "config/pi/extensions"], { ...LINKED, "/p/config/pi/extensions": "/p/config/pi/extensions" });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toContain("Pi loads its settings and code from .pi/");
+    });
+
+    it("keeps the default staging folder valid", async () => {
+      expect(await run(".pi/chain/staging/B-01.md", ALLOWED, LINKED)).toEqual({ ok: true, path: "/p/config/pi/chain/staging/B-01.md" });
+      expect(await run("config/pi/chain/staging/B-01.md", ALLOWED, LINKED)).toEqual({ ok: true, path: "/p/config/pi/chain/staging/B-01.md" });
+    });
+
+    it("refuses a specs folder that holds a .git that is a link, and writes into that .git", async () => {
+      const table = { "/": "/", "/p": "/p", "/p/vcs": "/p/vcs", "/p/vcs/git": "/p/vcs/git", "/p/.git": "/p/vcs/git" };
+      const held = await run("vcs/x", ["vcs"], table);
+      expect(held.ok).toBe(false);
+      expect((await run("vcs/git/hooks/pre-commit", ["docs/specs"], table)).ok).toBe(false);
+      expect((await run(".git/config", ALLOWED, table)).ok).toBe(false);
+    });
+  });
+
+  it("treats a logs folder under .pi/chain as the chain's own", async () => {
+    const dirs = ["docs/specs", ".pi/chain/mylogs/drafts"];
+    expect((await run(".pi/chain/mylogs/drafts/x.md", dirs, SETTLED, ".pi/chain/mylogs")).ok).toBe(false);
+    expect((await run(".pi/chain/mylogs/drafts/x.md", dirs, SETTLED, "logs")).ok).toBe(true);
+  });
+});
+
 describe("checkAnalystWrite", () => {
   const write = (input: unknown, state = stateWith({ "A-01": "in_progress", "B-01": "done" }), realpath: RealPath = PROJECT) =>
     checkAnalystWrite("write", input, ROOT, CONFIG, state, guardEnv(realpath));
@@ -240,6 +435,12 @@ describe("checkAnalystWrite", () => {
     expect(await write("docs/specs/C-01.md")).toEqual({ ok: true, path: "/p/docs/specs/C-01.md" });
     expect(await write(".pi/chain/staging/A-01.md")).toEqual({ ok: true, path: "/p/.pi/chain/staging/A-01.md" });
     expect(await write("docs/specs/A-01.md", stateWith({}))).toEqual({ ok: true, path: "/p/docs/specs/A-01.md" });
+  });
+
+  it("refuses a specs folder that links into .pi", async () => {
+    const linked = realpaths({ "/": "/", "/p": "/p", "/p/docs": "/p/docs", "/p/docs/specs": "/p/.pi", "/p/.pi": "/p/.pi" });
+    const result = await write("docs/specs/chain.json", stateWith({}), linked);
+    expect(result.ok).toBe(false);
   });
 
   it("keeps the folder checks of checkAnalystWritePath", async () => {

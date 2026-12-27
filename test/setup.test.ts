@@ -242,6 +242,10 @@ describe("answerQuestion", () => {
     ["backlog", "../backlog.md", "backlog must be a relative path inside the project"],
     ["backlog", ".pi/chain/state.json", "backlog must not overwrite the chain's own files (.pi/chain.json, .pi/chain/)"],
     ["specsDir", "/abs/specs", "specsDir must be a relative path inside the project"],
+    ["specsDir", ".", 'specsDir "." is refused: analysis sessions write in it, and it is the project root, which holds .pi/ and .git/'],
+    ["specsDir", ".pi/chain", 'specsDir ".pi/chain" is refused: analysis sessions write in it, and the chain keeps its own files in .pi/chain/'],
+    ["analystStagingDir", ".pi", 'analystStagingDir ".pi" is refused: analysis sessions write in it, and Pi loads its settings and code from .pi/'],
+    ["analystStagingDir", ".git/hooks", 'analystStagingDir ".git/hooks" is refused: analysis sessions write in it, and git keeps its settings and hooks (code it runs) in a .git/ folder'],
     ["pointBudget", "0", "pointBudget must be a positive number"],
     ["pointBudget", "six", "pointBudget must be a positive number"],
     ["maxCostPerChain", "-5", "maxCostPerChain must be a positive number"],
@@ -352,6 +356,29 @@ describe("answerQuestion", () => {
 
     expect(isFinished(SPECS_DIR_QUESTIONNAIRE, state)).toBe(true);
     expect(state.draft.specsDir).toBe("docs/backlog-specs");
+  });
+
+  it("asks the specs folder again when the other folder reaches Pi's own files", () => {
+    const state = answerAll(SPECS_DIR_QUESTIONNAIRE, [".pi"]);
+
+    expect(isFinished(SPECS_DIR_QUESTIONNAIRE, state)).toBe(false);
+    expect(state.error).toBe('specsDir ".pi" is refused: analysis sessions write in it, and Pi loads its settings and code from .pi/');
+  });
+
+  it("accepts the default staging folder and another folder under .pi/chain", () => {
+    for (const answer of [".pi/chain/staging", ".pi/chain/drafts"]) {
+      const after = answerQuestion(CONFIG_QUESTIONNAIRE, stateAt("analystStagingDir"), answer, context);
+
+      expect(after.error).toBeUndefined();
+      expect(after.draft.analystStagingDir).toBe(answer);
+    }
+  });
+
+  it("refuses a logs folder that makes the staging folder one of the chain's own", () => {
+    const after = answerQuestion(CONFIG_QUESTIONNAIRE, stateAt("logsDir"), ".pi/chain/staging", context);
+
+    expect(after.error).toContain("analystStagingDir");
+    expect(after.error).toContain("the chain writes its logs there");
   });
 });
 
