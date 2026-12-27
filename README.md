@@ -154,8 +154,9 @@ The script is in the installed package: for a user-wide install from GitHub, `~/
 
 - It runs `pi "/backlog-chain-start"` and **relaunches Pi every time it exits**, also after `/quit`, with `/backlog-chain-start --relaunch`: the chain resumes, a stop requested with `/backlog-chain-stop` and the caps are kept, and a quota wait goes on.
 - **To stop it**, quit Pi and press Ctrl+C during the announced wait before the relaunch. The wait grows when Pi keeps exiting quickly, and after five quick exits in a row the launcher gives up.
-- **With tmux** installed, the loop runs in a tmux session named after the project: close the terminal or drop the SSH connection and it goes on. The launcher prints the name; `tmux attach -t <name>` brings it back, and running the launcher again attaches instead of starting a second loop.
+- **With tmux** installed, the loop runs in a tmux session named after the project: close the terminal or drop the SSH connection and it goes on. The session is named `backlog-chain-<folder>-<number>`: tmux shows the name when you detach, and `tmux ls` lists it. `tmux attach -t <name>` brings it back, and running the launcher again attaches instead of starting a second loop.
 - **Without tmux** (or with `--no-tmux`) the loop runs in the current terminal and ends with it.
+- A command the agent was running can keep running after Pi crashes or is killed: the launcher restarts Pi, it does not stop that command.
 - It also kills a Pi that is completely stuck: one whose heartbeat shows no progress for `watchdogMinutes` plus five minutes during a run. An idle, listening, paused or frozen chain is never killed.
 
 ### Stop, freeze and notes
