@@ -12,6 +12,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { askChoice, askLabel, askText } from "./dialog-ui.ts";
 import {
   ANALYSIS_STATUS,
   ANALYSIS_TITLE,
@@ -55,6 +56,7 @@ import {
   type CostEntry,
 } from "../../src/caps.ts";
 import { DEFAULT_CONFIG, type ChainConfig, type Executor } from "../../src/config.ts";
+import { startCursor } from "../../src/dialog.ts";
 import {
   FREEZE_COMMAND,
   NEXT_COMMAND,
@@ -606,11 +608,24 @@ async function askQuestions(
   context: QuestionContext,
 ): Promise<Draft | undefined> {
   let state = startQuestionnaire(questionnaire, draft, context);
+  let cursor = 0;
   for (let prompt = promptFor(questionnaire, state, context); prompt; prompt = promptFor(questionnaire, state, context)) {
-    const answer =
-      prompt.kind === "select" ? await ctx.ui.select(prompt.title, [...prompt.options]) : await ctx.ui.input(prompt.title);
+    const position = state.position;
+    let answer: string | undefined;
+    if (prompt.kind === "select") {
+      const chosen = await askChoice(ctx, prompt.title, prompt.options, cursor);
+      answer = chosen?.label;
+      cursor = chosen?.cursor ?? 0;
+    } else {
+      answer = await askText(ctx, prompt.title);
+    }
     if (answer === undefined) return undefined;
     state = answerQuestion(questionnaire, state, answer, context);
+    // A tool turned on or off asks the same question again: the cursor stays where it was.
+    if (prompt.kind === "select") {
+      const next = promptFor(questionnaire, state, context);
+      cursor = startCursor(state.position === position, cursor, next?.kind === "select" ? next.options.length : 0);
+    }
   }
   return state.draft;
 }
@@ -621,10 +636,10 @@ async function askQuestions(
  */
 async function confirmSummary(ctx: ExtensionCommandContext, confirmation: Confirmation): Promise<boolean> {
   for (;;) {
-    const label = await ctx.ui.select(confirmation.title, confirmation.choices.map((entry) => entry.label));
+    const label = await askLabel(ctx, confirmation.title, confirmation.choices.map((entry) => entry.label));
     const choice = confirmation.choices.find((entry) => entry.label === label)?.choice ?? "cancel";
     if (choice !== "show_full") return choice === "confirm";
-    await ctx.ui.select(confirmation.full.title, [...confirmation.full.options]);
+    await askLabel(ctx, confirmation.full.title, confirmation.full.options);
   }
 }
 
@@ -653,7 +668,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
     }
     const useDefaults = "Use defaults";
     const stepByStep = "Configure step by step";
-    const shortcut = await ctx.ui.select(setupIntroTitle(CONFIG_DIR_NAME), [useDefaults, stepByStep, CANCEL]);
+    const shortcut = await askLabel(ctx, setupIntroTitle(CONFIG_DIR_NAME), [useDefaults, stepByStep, CANCEL]);
     if (shortcut !== useDefaults && shortcut !== stepByStep) return setupCancelled(ctx);
 
     const context = await questionContext(ctx, "default", services);
@@ -679,7 +694,8 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
       const { specsDir } = configFromDraft(draft, CONFIG_DIR_NAME);
       const summary = await readSpecsFolder(files, paths, specsDir);
       if (specCount(summary) === 0) break;
-      const label = await ctx.ui.select(
+      const label = await askLabel(
+        ctx,
         specsFolderTitle(specsDir, summary),
         SPECS_FOLDER_CHOICES.map((entry) => entry.label),
       );
@@ -698,7 +714,8 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
     for (;;) {
       const { backlog } = configFromDraft(draft, CONFIG_DIR_NAME);
       if (!isForeignBacklog(await files.readText(join(paths.root, backlog)))) break;
-      const label = await ctx.ui.select(
+      const label = await askLabel(
+        ctx,
         foreignBacklogTitle(backlog),
         BACKLOG_FILE_CHOICES.map((entry) => entry.label),
       );
@@ -711,7 +728,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
 
     const config = configFromDraft(draft, CONFIG_DIR_NAME);
     const proceed = "Continue";
-    if ((await ctx.ui.select(specsElsewhereNotice(config.specsDir), [proceed, CANCEL])) !== proceed) {
+    if ((await askLabel(ctx, specsElsewhereNotice(config.specsDir), [proceed, CANCEL])) !== proceed) {
       return setupCancelled(ctx);
     }
 
@@ -719,7 +736,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
     if (!hasGitignoreEntry(await files.readText(join(ctx.cwd, ".gitignore")), CONFIG_DIR_NAME)) {
       // Read before anything is written: the commit is offered only for a .gitignore that was clean before the setup.
       const question = gitignoreQuestion(CONFIG_DIR_NAME, await readGitignoreGitState(git));
-      const label = await ctx.ui.select(question.title, question.choices.map((entry) => entry.label));
+      const label = await askLabel(ctx, question.title, question.choices.map((entry) => entry.label));
       const choice = question.choices.find((entry) => entry.label === label)?.choice;
       if (choice === undefined) return setupCancelled(ctx);
       gitignore = choice;
@@ -752,7 +769,7 @@ async function runSetup(ctx: ExtensionCommandContext, services: SetupServices): 
 
 /** Offers the setup in a project that is not initialized; `not_initialized` when the operator cancels it. */
 async function offerSetup(ctx: ExtensionCommandContext, services: SetupServices): Promise<SetupOutcome> {
-  const choice = await ctx.ui.select(notInitializedTitle(CONFIG_DIR_NAME), [RUN_SETUP, CANCEL]);
+  const choice = await askLabel(ctx, notInitializedTitle(CONFIG_DIR_NAME), [RUN_SETUP, CANCEL]);
   return choice === RUN_SETUP ? runSetup(ctx, services) : "not_initialized";
 }
 

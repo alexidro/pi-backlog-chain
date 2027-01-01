@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderBacklog } from "../src/backlog.ts";
 import { DEFAULT_CONFIG, type ChainConfig } from "../src/config.ts";
 import { loadChain } from "../src/files.ts";
+import { labelChoices, plainText, type DialogChoice, type DialogText } from "../src/dialog.ts";
 import { parseItem } from "../src/item.ts";
 import {
   BACKLOG_FILE_CHOICES,
@@ -23,10 +24,8 @@ import {
   configDraft,
   configFromDraft,
   BACK_TO_CONFIRMATION,
-  MAX_CHOICE_HELP_LINES,
   MAX_COMPACT_SETTINGS,
   MAX_HELP_LINE_LENGTH,
-  SELECT_ROWS_BUDGET,
   SHOW_FULL_SETTINGS,
   compactSettingsLines,
   configConfirmation,
@@ -77,6 +76,9 @@ const STATE = "/project/.pi/chain/state.json";
 const GLOBAL = "/home/me/.pi/agent/chain.json";
 const NOW = "2026-12-11T19:30:00.000Z";
 const spec = (frontmatter: string) => `---\n${frontmatter}\n---\n\n# Title\n`;
+const labelsOf = (options: readonly DialogChoice[]) => options.map((option) => option.label);
+/** The lines of a dialog text as the plain dialog shows them. */
+const linesOf = (text: DialogText | undefined) => (text === undefined ? [] : plainText(text).split("\n"));
 
 const keyAt = (questionnaire: Questionnaire, state: QuestionnaireState) => questionnaire.questions[state.position]?.key;
 
@@ -96,7 +98,7 @@ function stateAt(key: string, draft: Draft = configDraft(DEFAULT_CONFIG), ctx: Q
   while (keyAt(CONFIG_QUESTIONNAIRE, state) !== key) {
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, state, ctx);
     if (!prompt) throw new Error(`question ${key} not reached`);
-    state = answerQuestion(CONFIG_QUESTIONNAIRE, state, prompt.kind === "select" ? (prompt.options[0] ?? "") : "", ctx);
+    state = answerQuestion(CONFIG_QUESTIONNAIRE, state, prompt.kind === "select" ? (prompt.options[0]?.label ?? "") : "", ctx);
   }
   return state;
 }
@@ -105,7 +107,7 @@ function stateAt(key: string, draft: Draft = configDraft(DEFAULT_CONFIG), ctx: Q
 function keepAll(questionnaire: Questionnaire, draft: Draft, ctx: QuestionContext = context): QuestionnaireState {
   let state = startQuestionnaire(questionnaire, draft, ctx);
   for (let prompt = promptFor(questionnaire, state, ctx); prompt; prompt = promptFor(questionnaire, state, ctx)) {
-    state = answerQuestion(questionnaire, state, prompt.kind === "select" ? (prompt.options[0] ?? "") : "", ctx);
+    state = answerQuestion(questionnaire, state, prompt.kind === "select" ? (prompt.options[0]?.label ?? "") : "", ctx);
   }
   return state;
 }
@@ -146,20 +148,20 @@ describe("promptFor", () => {
   it("shows the default of a free value in the title of a text input", () => {
     const state = startQuestionnaire(CONFIG_QUESTIONNAIRE, configDraft(DEFAULT_CONFIG), context);
 
-    expect(promptFor(CONFIG_QUESTIONNAIRE, state, context)).toEqual({
-      kind: "input",
-      title: [
-        "Paths and tests · backlog",
-        "Generated backlog view (a project-relative file)",
-        ...CONFIG_QUESTIONS[0]!.help,
-        "Default: backlog.md",
-        "Type a new value, or press Enter to keep it.",
-      ].join("\n"),
-    });
+    const prompt = promptFor(CONFIG_QUESTIONNAIRE, state, context);
+
+    expect(prompt?.kind).toBe("input");
+    expect(linesOf(prompt?.title)).toEqual([
+      "Paths and tests · backlog",
+      "Generated backlog view (a project-relative file)",
+      ...CONFIG_QUESTIONS[0]!.help,
+      "Default: backlog.md",
+      "Type a new value, or press Enter to keep it.",
+    ]);
   });
 
   it("shows the help of the question between the heading and the value", () => {
-    const lines = promptFor(CONFIG_QUESTIONNAIRE, stateAt("testCommand"), context)?.title.split("\n") ?? [];
+    const lines = linesOf(promptFor(CONFIG_QUESTIONNAIRE, stateAt("testCommand"), context)?.title);
 
     expect(lines.slice(0, 2)).toEqual(["Paths and tests · testCommand", "Command that verifies an item"]);
     expect(lines.slice(2, 4).join(" ")).toContain("The command the chain runs after each item to check it works");
@@ -167,11 +169,11 @@ describe("promptFor", () => {
   });
 
   it("tells what to do in a choice question, naming the value in place", () => {
-    const title = promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor"), context)?.title ?? "";
+    const title = linesOf(promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor"), context)?.title).join("\n");
 
     expect(title).toContain("\nPick one. The first option is the default value.");
     const current = { ...context, valueLabel: "current" as const };
-    expect(promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor", undefined, current), current)?.title).toContain(
+    expect(linesOf(promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor", undefined, current), current)?.title).join("\n")).toContain(
       "Pick one. The first option is the current value.",
     );
   });
@@ -180,23 +182,23 @@ describe("promptFor", () => {
     const current = { ...context, valueLabel: "current" as const };
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("pointBudget", configDraft({ ...DEFAULT_CONFIG, pointBudget: 9 }), current), current);
 
-    expect(prompt?.title).toContain("\nCurrent: 9\nType a new value, or press Enter to keep it.");
+    expect(linesOf(prompt?.title).join("\n")).toContain("\nCurrent: 9\nType a new value, or press Enter to keep it.");
   });
 
   it("offers fixed choices with the value in place first", () => {
     expect(promptFor(CONFIG_QUESTIONNAIRE, stateAt("executor"), context)).toMatchObject({
       kind: "select",
-      options: ["auto (default)", "pi-subagents", "direct"],
+      options: labelChoices(["auto (default)", "pi-subagents", "direct"]),
     });
     expect(promptFor(CONFIG_QUESTIONNAIRE, stateAt("review.thinking"), context)).toMatchObject({
-      options: ["same as the session (default)", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      options: labelChoices(["same as the session (default)", "off", "minimal", "low", "medium", "high", "xhigh", "max"]),
     });
   });
 
   it("offers the available models plus same as the session for review.model", () => {
     expect(promptFor(CONFIG_QUESTIONNAIRE, stateAt("review.model"), context)).toMatchObject({
       kind: "select",
-      options: ["same as the session (default)", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+      options: labelChoices(["same as the session (default)", "anthropic/claude-sonnet-4-5", "openai/gpt-5"]),
     });
   });
 
@@ -205,14 +207,14 @@ describe("promptFor", () => {
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("review.model", draft), context);
 
     expect(prompt).toMatchObject({
-      options: ["sonnet (default)", "same as the session", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+      options: labelChoices(["sonnet (default)", "same as the session", "anthropic/claude-sonnet-4-5", "openai/gpt-5"]),
     });
   });
 
   it("shows the error of the refused answer under the question", () => {
     const state = answerQuestion(CONFIG_QUESTIONNAIRE, stateAt("pointBudget"), "0", context);
 
-    expect(promptFor(CONFIG_QUESTIONNAIRE, state, context)?.title).toMatch(/\nInvalid answer: pointBudget must be a positive number$/);
+    expect(linesOf(promptFor(CONFIG_QUESTIONNAIRE, state, context)?.title).join("\n")).toMatch(/\nInvalid answer: pointBudget must be a positive number$/);
   });
 
   it("returns undefined once every question is answered", () => {
@@ -337,7 +339,7 @@ describe("answerQuestion", () => {
 
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, state, discovered);
     expect(prompt).toMatchObject({ kind: "input" });
-    expect(prompt?.title).toContain("Available: scout, worker, reviewer, my-planner; or type another name");
+    expect(linesOf(prompt?.title).join("\n")).toContain("Available: scout, worker, reviewer, my-planner; or type another name");
 
     const answered = answerQuestion(CONFIG_QUESTIONNAIRE, state, "something-else", discovered);
     expect(answered.draft.agents).toEqual({ analyst: "something-else", worker: "worker", reviewer: "reviewer" });
@@ -347,7 +349,7 @@ describe("answerQuestion", () => {
     for (const ctx of [context, { ...context, agents: [] }]) {
       const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("agents.worker", configDraft(DEFAULT_CONFIG), ctx), ctx);
 
-      expect(prompt?.title).not.toContain("Available");
+      expect(linesOf(prompt?.title).join("\n")).not.toContain("Available");
     }
   });
 
@@ -388,7 +390,7 @@ describe("GLOBAL_QUESTIONNAIRE", () => {
   it("ends at once when the weekly reset is skipped, with no global settings", () => {
     const prompt = promptFor(GLOBAL_QUESTIONNAIRE, startQuestionnaire(GLOBAL_QUESTIONNAIRE, start, context), context);
     expect(prompt).toMatchObject({ kind: "select" });
-    expect(prompt?.kind === "select" && prompt.options[0]).toBe("skip (no weekly reset) (default)");
+    expect(prompt?.kind === "select" && prompt.options[0]?.label).toBe("skip (no weekly reset) (default)");
 
     const state = answerAll(GLOBAL_QUESTIONNAIRE, ["skip (no weekly reset) (default)"], start);
     expect(isFinished(GLOBAL_QUESTIONNAIRE, state)).toBe(true);
@@ -397,9 +399,9 @@ describe("GLOBAL_QUESTIONNAIRE", () => {
 
   it("asks time and timezone after a day, with 09:00 and the local time zone as defaults", () => {
     let state = answerAll(GLOBAL_QUESTIONNAIRE, ["monday"], start);
-    expect(promptFor(GLOBAL_QUESTIONNAIRE, state, context)?.title).toContain("Default: 09:00");
+    expect(linesOf(promptFor(GLOBAL_QUESTIONNAIRE, state, context)?.title)).toContain("Default: 09:00");
     state = answerQuestion(GLOBAL_QUESTIONNAIRE, state, "", context);
-    expect(promptFor(GLOBAL_QUESTIONNAIRE, state, context)?.title).toContain("Default: Europe/Rome");
+    expect(linesOf(promptFor(GLOBAL_QUESTIONNAIRE, state, context)?.title)).toContain("Default: Europe/Rome");
     state = answerQuestion(GLOBAL_QUESTIONNAIRE, state, "", context);
 
     expect(globalConfigFromDraft(state.draft)).toEqual({
@@ -562,7 +564,7 @@ describe("confirmations", () => {
   it("summarizes the default setup in a few lines of the title", () => {
     const { title } = setupConfirmation(plan, paths, context, GLOBAL);
 
-    expect(title.split("\n")).toEqual([
+    expect(linesOf(title)).toEqual([
       "Write the backlog-chain setup?",
       '"Write the setup" creates these files now; nothing has been written yet.',
       "Settings: all at their defaults",
@@ -573,7 +575,7 @@ describe("confirmations", () => {
   it("names the values that differ from the defaults in the setup title", () => {
     const { title } = setupConfirmation({ ...plan, config: { ...DEFAULT_CONFIG, executor: "direct" } }, paths, context, GLOBAL);
 
-    expect(title).toContain("Settings that differ from the defaults:\n  executor: direct");
+    expect(plainText(title)).toContain("Settings that differ from the defaults:\n  executor: direct");
   });
 
   it("adds the extras of the plan in short lines", () => {
@@ -590,20 +592,21 @@ describe("confirmations", () => {
       GLOBAL,
     );
 
-    expect(title).toContain("2 existing spec(s) recorded as done; 1 invalid not recorded");
-    expect(title).toContain(".gitignore: add .pi/chain/ and commit it alone");
-    expect(title).toContain("Global settings: weekly quota reset monday 09:00 UTC");
-    expect(title).not.toContain(GLOBAL);
+    const text = plainText(title);
+    expect(text).toContain("2 existing spec(s) recorded as done; 1 invalid not recorded");
+    expect(text).toContain(".gitignore: add .pi/chain/ and commit it alone");
+    expect(text).toContain("Global settings: weekly quota reset monday 09:00 UTC");
+    expect(text).not.toContain(GLOBAL);
   });
 
   it("says a .gitignore line is not committed", () => {
-    expect(setupConfirmation({ ...plan, gitignore: "add" }, paths, context, GLOBAL).title).toContain(
+    expect(plainText(setupConfirmation({ ...plan, gitignore: "add" }, paths, context, GLOBAL).title)).toContain(
       ".gitignore: add .pi/chain/, not committed",
     );
   });
 
   it("says no global reset was chosen", () => {
-    expect(setupConfirmation({ ...plan, globalConfig: {} }, paths, context, GLOBAL).title).toContain(
+    expect(plainText(setupConfirmation({ ...plan, globalConfig: {} }, paths, context, GLOBAL).title)).toContain(
       "Global settings: weekly quota reset none",
     );
   });
@@ -611,7 +614,7 @@ describe("confirmations", () => {
   it("opens the complete setup summary, with the way back first", () => {
     const { full } = setupConfirmation(plan, paths, context, GLOBAL);
 
-    expect(full.title).toContain("Write the backlog-chain setup?");
+    expect(plainText(full.title)).toContain("Write the backlog-chain setup?");
     expect(full.options[0]).toBe(BACK_TO_CONFIRMATION);
     expect(full.options.slice(1)).toEqual(setupSummary(plan, paths, context, GLOBAL));
   });
@@ -620,14 +623,12 @@ describe("confirmations", () => {
     const confirmation = configConfirmation({ ...DEFAULT_CONFIG, maxCostPerChain: 5 }, context, ".pi/chain.json");
 
     expect(choices(confirmation)).toEqual(["Save the settings", SHOW_FULL_SETTINGS, "Cancel"]);
-    expect(confirmation.title).toBe(
-      [
-        "Save these settings to .pi/chain.json?",
-        '"Save the settings" rewrites .pi/chain.json only; specs and state are not touched.',
-        "Settings that differ from the defaults:",
-        "  maxCostPerChain: 5",
-      ].join("\n"),
-    );
+    expect(linesOf(confirmation.title)).toEqual([
+      "Save these settings to .pi/chain.json?",
+      '"Save the settings" rewrites .pi/chain.json only; specs and state are not touched.',
+      "Settings that differ from the defaults:",
+      "  maxCostPerChain: 5",
+    ]);
   });
 
   it("opens every option of the config in the full settings", () => {
@@ -685,15 +686,13 @@ describe("specs folder texts", () => {
   it("summarizes the folder in the title", () => {
     const title = specsFolderTitle("docs/specs", { withMetadata: ["A"], withoutMetadata: ["B", "C"], invalid: [] });
 
-    expect(title).toBe(
-      [
-        "docs/specs already contains 3 spec file(s):",
-        "- 1 with backlog-chain metadata;",
-        "- 2 without metadata: they would all be treated as ready work items, including work already done;",
-        "- 0 invalid.",
-        "Every .md file in this folder would be read as a work item. What should the setup do?",
-      ].join("\n"),
-    );
+    expect(linesOf(title)).toEqual([
+      "docs/specs already contains 3 spec file(s):",
+      "- 1 with backlog-chain metadata;",
+      "- 2 without metadata: they would all be treated as ready work items, including work already done;",
+      "- 0 invalid.",
+      "Every .md file in this folder would be read as a work item. What should the setup do?",
+    ]);
   });
 
   it("offers another folder, mark as done, as is and cancel, each saying what happens to the files", () => {
@@ -703,12 +702,10 @@ describe("specs folder texts", () => {
   });
 
   it("warns that specs elsewhere are neither used nor converted", () => {
-    expect(specsElsewhereNotice("docs/specs")).toBe(
-      [
-        "Only the files in docs/specs are read as work items. Existing specs elsewhere in the project are neither used nor converted.",
-        "Continue goes on with the setup (nothing is written yet); Cancel stops it.",
-      ].join("\n"),
-    );
+    expect(linesOf(specsElsewhereNotice("docs/specs"))).toEqual([
+      "Only the files in docs/specs are read as work items. Existing specs elsewhere in the project are neither used nor converted.",
+      "Continue goes on with the setup (nothing is written yet); Cancel stops it.",
+    ]);
   });
 });
 
@@ -875,11 +872,11 @@ describe("gitignoreQuestion", () => {
       { choice: "add", label: "Add the line (you commit .gitignore yourself)" },
       { choice: "add_and_commit", label: "Add the line and commit it (a commit with .gitignore alone)" },
     ]);
-    expect(question.title.split("\n")[0]).toBe(
+    expect(linesOf(question.title)[0]).toBe(
       ".pi/chain/ holds local files (state, logs, drafts and lock). Add it to .gitignore?",
     );
-    expect(question.title).toContain("a line in .gitignore makes git skip them");
-    expect(question.title).toContain("A changed .gitignore must be committed before the chain starts");
+    expect(plainText(question.title)).toContain("a line in .gitignore makes git skip them");
+    expect(plainText(question.title)).toContain("A changed .gitignore must be committed before the chain starts");
   });
 
   it.each([
@@ -889,7 +886,7 @@ describe("gitignoreQuestion", () => {
     const question = gitignoreQuestion(".pi", git);
 
     expect(question.choices.map((entry) => entry.choice)).toEqual(["leave", "add"]);
-    expect(question.title).toContain(`Committing it from here is not offered: ${why}.`);
+    expect(plainText(question.title)).toContain(`Committing it from here is not offered: ${why}.`);
   });
 });
 
@@ -1140,12 +1137,6 @@ describe("the help of the questions", () => {
     }
   });
 
-  it("keeps the help of the model list to two lines, so its ten options fit 24 rows", () => {
-    const model = CONFIG_QUESTIONS.find((question) => question.key === "review.model");
-
-    expect(model?.help.length).toBeLessThanOrEqual(MAX_CHOICE_HELP_LINES);
-  });
-
   it("explains the settings with an example of a value", () => {
     const help = (key: string) => CONFIG_QUESTIONS.find((question) => question.key === key)?.help.join(" ") ?? "";
 
@@ -1160,70 +1151,62 @@ describe("the help of the questions", () => {
       const position = questionnaire.questions.indexOf(question);
       const draft = questionnaire === GLOBAL_QUESTIONNAIRE ? { quotaWeeklyReset: { day: "monday", time: "09:00", timezone: "UTC" } } : configDraft(DEFAULT_CONFIG);
       const prompt = promptFor(questionnaire, { draft, position }, context);
-      const lines = prompt?.title.split("\n") ?? [];
+      const lines = linesOf(prompt?.title);
+      const first = question.warning === undefined ? 2 : 3;
 
-      expect(lines.slice(2, 2 + question.help.length), question.key).toEqual(question.help);
+      expect(lines.slice(first, first + question.help.length), question.key).toEqual(question.help);
     }
   });
 
-  it("keeps every prompt within a line budget", () => {
+  it("keeps every prompt short, whatever the terminal: the dialog drops lines to fit", () => {
     for (const question of allQuestions) {
       const questionnaire = question.key.startsWith("quotaWeeklyReset") ? GLOBAL_QUESTIONNAIRE : CONFIG_QUESTIONNAIRE;
       const position = questionnaire.questions.indexOf(question);
       const draft = questionnaire === GLOBAL_QUESTIONNAIRE ? { quotaWeeklyReset: { day: "monday", time: "09:00", timezone: "UTC" } } : configDraft(DEFAULT_CONFIG);
       const prompt = promptFor(questionnaire, { draft, position }, context);
-      const lines = prompt?.title.split("\n") ?? [];
 
-      if (prompt?.kind === "select") expect(lines.length + prompt.options.length, question.key).toBeLessThanOrEqual(SELECT_ROWS_BUDGET);
-      else expect(lines.length, question.key).toBeLessThanOrEqual(9);
+      expect(linesOf(prompt?.title).length, question.key).toBeLessThanOrEqual(9);
     }
   });
 
-  describe("with a long list of models", () => {
-    const withModels = (count: number): QuestionContext => ({
-      ...context,
-      models: Array.from({ length: count }, (_, index) => `provider/model-${index}`),
-    });
-    const modelPrompt = (count: number) => {
-      const ctx = withModels(count);
-      return promptFor(CONFIG_QUESTIONNAIRE, stateAt("review.model", configDraft(DEFAULT_CONFIG), ctx), ctx);
-    };
-    const model = CONFIG_QUESTIONS.find((question) => question.key === "review.model");
+  it("gives every line of a prompt a role: heading first, explanation as text, the value and the way to keep it muted", () => {
+    const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("testCommand"), context);
+    const roles = prompt?.title.map((line) => line.role);
 
-    it("keeps the whole help and the instruction when the options leave room", () => {
-      const lines = modelPrompt(4)?.title.split("\n");
+    expect(roles).toEqual(["heading", "heading", "text", "text", "muted", "muted"]);
+  });
 
-      expect(lines?.slice(2, 2 + (model?.help.length ?? 0))).toEqual(model?.help);
-      expect(lines?.at(-1)).toBe("Pick one. The first option is the default value.");
-    });
+  it("lists the available names as secondary text, and a refused answer as an error", () => {
+    const withAgents = { ...context, agents: ["scout", "worker"] };
+    const state = { ...stateAt("agents.analyst", configDraft({ ...DEFAULT_CONFIG, executor: "pi-subagents" }), withAgents), error: "not an agent" };
+    const prompt = promptFor(CONFIG_QUESTIONNAIRE, state, withAgents);
 
-    it("drops the help, then the instruction, as the options fill the screen", () => {
-      // 10 options (9 models): room for the heading, the question and the instruction.
-      expect(modelPrompt(9)?.title.split("\n")).toEqual([
-        "Final review · review.model",
-        "Model of the final reviewer",
-        "Pick one. The first option is the default value.",
-      ]);
-      // 11 options and a position line: the heading and the question alone.
-      expect(modelPrompt(10)?.title.split("\n")).toEqual(["Final review · review.model", "Model of the final reviewer"]);
-      expect(modelPrompt(40)?.title.split("\n")).toHaveLength(2);
-    });
+    expect(prompt?.title.find((line) => line.text.startsWith("Available"))?.role).toBe("muted");
+    expect(prompt?.title.at(-1)).toEqual({ role: "error", text: "Invalid answer: not an agent" });
+  });
+
+  it("does not shorten a list of options: the dialog scrolls it", () => {
+    const models = Array.from({ length: 40 }, (_, index) => `provider/model-${index}`);
+    const ctx = { ...context, models };
+    const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt("review.model", configDraft(DEFAULT_CONFIG), ctx), ctx);
+
+    expect(prompt?.kind === "select" && prompt.options).toHaveLength(41);
+    expect(linesOf(prompt?.title).length).toBeGreaterThanOrEqual(5);
   });
 });
 
 describe("the first dialogs of the setup", () => {
-  const lines = (text: string) => text.split("\n");
-
   it("explains what the setup creates and what each of the three choices does", () => {
     const title = setupIntroTitle(".pi");
+    const text = plainText(title);
 
-    expect(lines(title)[0]).toBe("Set up backlog-chain in this project");
-    expect(title).toContain(".pi/chain.json (the settings)");
-    expect(title).toContain("a specs folder with a\nguide and a template");
-    expect(title).toContain("backlog.md (the list of items)");
-    expect(title).toContain("- Use defaults: nothing more is asked (change it later: /backlog-chain-config)");
-    expect(title).toContain(`- Configure step by step: up to ${CONFIG_QUESTIONS.length} questions, each one explained`);
-    expect(title).toContain("- Cancel: nothing is written");
+    expect(title[0]).toEqual({ role: "heading", text: "Set up backlog-chain in this project" });
+    expect(text).toContain(".pi/chain.json (the settings)");
+    expect(text).toContain("a specs folder with a\nguide and a template");
+    expect(text).toContain("backlog.md (the list of items)");
+    expect(text).toContain("- Use defaults: nothing more is asked (change it later: /backlog-chain-config)");
+    expect(text).toContain(`- Configure step by step: up to ${CONFIG_QUESTIONS.length} questions, each one explained`);
+    expect(text).toContain("- Cancel: nothing is written");
   });
 
   it.each([
@@ -1231,23 +1214,48 @@ describe("the first dialogs of the setup", () => {
     ["the offer to run the setup", notInitializedTitle(".pi")],
     ["the .gitignore question", gitignoreQuestion(".pi", "clean").title],
   ])("breaks the lines of %s so none wraps in 80 columns", (_name, title) => {
-    for (const line of lines(title).slice(1)) expect(line.length).toBeLessThanOrEqual(MAX_HELP_LINE_LENGTH);
+    for (const line of title.slice(1)) expect(line.text.length).toBeLessThanOrEqual(MAX_HELP_LINE_LENGTH);
   });
 
   it("explains the offer to run the setup", () => {
     const title = notInitializedTitle(".pi");
+    const text = plainText(title);
 
-    expect(lines(title)[0]).toBe("This project is not initialized for backlog-chain.");
-    expect(title).toContain("It has no .pi/chain.json yet");
-    expect(title).toContain("Run setup now");
-    expect(title).toContain("Cancel: nothing is written and the command does not run.");
+    expect(title[0]).toEqual({ role: "heading", text: "This project is not initialized for backlog-chain." });
+    expect(text).toContain("It has no .pi/chain.json yet");
+    expect(text).toContain("Run setup now");
+    expect(text).toContain("Cancel: nothing is written and the command does not run.");
   });
 
   it("tells what to do about a backlog file the chain did not generate", () => {
     const title = foreignBacklogTitle("notes.md");
 
-    expect(lines(title)[0]).toBe("notes.md already exists and was not generated by backlog-chain: the setup does not overwrite it.");
-    expect(title).toContain("the existing file is never touched");
+    expect(title[0]).toEqual({
+      role: "heading",
+      text: "notes.md already exists and was not generated by backlog-chain: the setup does not overwrite it.",
+    });
+    expect(plainText(title)).toContain("the existing file is never touched");
+  });
+
+  it("starts every dialog text with a heading and marks what to watch out for as a warning", () => {
+    const summary = { withMetadata: ["A"], withoutMetadata: ["B"], invalid: [] };
+    const plan: SetupPlan = { config: DEFAULT_CONFIG, markDone: [], markDoneSkipped: 0, gitignore: "leave" };
+    const texts = [
+      setupIntroTitle(".pi"),
+      notInitializedTitle(".pi"),
+      foreignBacklogTitle("notes.md"),
+      specsFolderTitle("docs/specs", summary),
+      specsElsewhereNotice("docs/specs"),
+      gitignoreQuestion(".pi", "dirty").title,
+      setupConfirmation(plan, paths, context, GLOBAL).title,
+      setupConfirmation(plan, paths, context, GLOBAL).full.title,
+      configConfirmation(DEFAULT_CONFIG, context, ".pi/chain.json").title,
+    ];
+
+    for (const text of texts) expect(text[0]?.role, plainText(text)).toBe("heading");
+    expect(specsFolderTitle("docs/specs", summary).map((line) => line.role)).toContain("warning");
+    expect(gitignoreQuestion(".pi", "dirty").title.at(-1)?.role).toBe("warning");
+    expect(gitignoreQuestion(".pi", "clean").title.map((line) => line.role)).not.toContain("warning");
   });
 });
 
@@ -1265,7 +1273,7 @@ describe("the analysisExtraTools question", () => {
   const tools = (state: QuestionnaireState) => state.draft.analysisExtraTools;
   const optionsOf = (ctx: QuestionContext, draft: Draft = configDraft(DEFAULT_CONFIG)) => {
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt(KEY, draft, ctx), ctx);
-    return prompt?.kind === "select" ? prompt.options : [];
+    return prompt?.kind === "select" ? labelsOf(prompt.options) : [];
   };
 
   it("is not asked when every installed tool is allowed already or never allowed", () => {
@@ -1327,11 +1335,11 @@ describe("the analysisExtraTools question", () => {
 
   it("warns that a tool turned on can do whatever it does, also change files, in the title", () => {
     const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt(KEY, configDraft(DEFAULT_CONFIG), TOOLS), TOOLS);
-    const lines = prompt?.title.split("\n") ?? [];
+    const title = prompt?.title ?? [];
 
-    expect(lines[0]).toBe("Analysis sessions · analysisExtraTools");
-    expect(lines[1]).toContain("one turned on can do whatever it does, also change files");
-    expect(lines.at(-1)).toBe("Pick a tool to turn it on or off. Done keeps the choice.");
+    expect(title[0]).toEqual({ role: "heading", text: "Analysis sessions · analysisExtraTools" });
+    expect(title[2]).toEqual({ role: "warning", text: "A tool turned on can do whatever it does, also change files." });
+    expect(title.at(-1)).toEqual({ role: "text", text: "Pick a tool to turn it on or off. Done keeps the choice." });
   });
 
   describe("with a long list of tools", () => {
@@ -1343,29 +1351,38 @@ describe("the analysisExtraTools question", () => {
       if (prompt?.kind !== "select") throw new Error("a select was expected");
       return prompt;
     };
-    const rows = (count: number) => {
-      const prompt = promptWith(count);
-      const visible = Math.min(prompt.options.length, 10) + (prompt.options.length > 10 ? 1 : 0);
-      return prompt.title.split("\n").length + visible;
-    };
 
-    it("fits 24 rows, keeping the warning in the heading, from one tool to a hundred", () => {
-      for (const count of [1, 5, 8, 9, 10, 11, 30, 100]) {
-        expect(rows(count), `${count} tools`).toBeLessThanOrEqual(SELECT_ROWS_BUDGET);
-        expect(promptWith(count).title, `${count} tools`).toContain("also change files");
+    it("keeps the warning in the prompt from one tool to a hundred: the dialog fits the screen", () => {
+      for (const count of [1, 5, 11, 30, 100]) {
+        const prompt = promptWith(count);
+
+        expect(prompt.options, `${count} tools`).toHaveLength(count + 1);
+        expect(prompt.title.map((line) => line.role), `${count} tools`).toContain("warning");
       }
     });
 
-    it("fits 80 columns: no line of the title or of an option is longer than the room Pi's selector leaves", () => {
+    it("fits 80 columns: no line of the title or of an option is longer than the room of the dialog", () => {
       const prompt = promptWith(30);
-      for (const line of prompt.title.split("\n")) expect(line.length, line).toBeLessThanOrEqual(MAX_HELP_LINE_LENGTH);
-      for (const option of prompt.options) expect(option.length, option).toBeLessThanOrEqual(70);
+      for (const line of prompt.title) expect(line.text.length, line.text).toBeLessThanOrEqual(MAX_HELP_LINE_LENGTH);
+      for (const option of prompt.options) expect(option.label.length, option.label).toBeLessThanOrEqual(70);
+    });
+
+    it("draws a tool as its mark, its name and where it comes from, each with its role", () => {
+      const on = configDraft({ ...DEFAULT_CONFIG, analysisExtraTools: ["tool_number_01"] });
+      const ctx = many(2);
+      const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt(KEY, on, ctx), ctx);
+      const options = prompt?.kind === "select" ? prompt.options : [];
+
+      expect(options[0]).toEqual({ label: "Done" });
+      expect(options[1]?.segments?.map((segment) => segment.role)).toEqual(["dim", "text", "muted"]);
+      expect(options[2]?.segments?.map((segment) => segment.role)).toEqual(["success", "text", "muted"]);
+      for (const option of options.slice(1)) expect(option.segments?.map((segment) => segment.text).join("")).toBe(option.label);
     });
 
     it("cuts a long origin or name, keeping the mark and the start of the name", () => {
       const ctx = withTools([installed("x".repeat(90), "npm:p".repeat(30))]);
       const prompt = promptFor(CONFIG_QUESTIONNAIRE, stateAt(KEY, configDraft(DEFAULT_CONFIG), ctx), ctx);
-      const option = prompt?.kind === "select" ? prompt.options[1] : undefined;
+      const option = prompt?.kind === "select" ? prompt.options[1]?.label : undefined;
 
       expect(option?.length).toBeLessThanOrEqual(70);
       expect(option?.startsWith("[ ] xxxx")).toBe(true);

@@ -1,6 +1,7 @@
 import { join, posix } from "node:path";
 import { offerableTools, toggleTool, type InstalledTool, type OfferedTool } from "./analyst-tools.ts";
 import { GENERATED_HEADER } from "./backlog.ts";
+import { labelChoices, part, type DialogChoice, type DialogText, type TextPart } from "./dialog.ts";
 import { GITIGNORE_COMMIT_MESSAGE, type GitignoreCommitResult, type GitignoreGitState } from "./git.ts";
 import { DEFAULT_CONFIG, EXECUTORS, THINKING_LEVELS, isRecord, type ChainConfig } from "./config.ts";
 import { WEEKDAYS, resolveGlobalConfig, serializeGlobalConfig, type GlobalConfig } from "./global-config.ts";
@@ -55,10 +56,11 @@ export interface Question {
   readonly text: string;
   /**
    * What the setting is and does, in plain words with an example: 1 to 3 lines of at most `MAX_HELP_LINE_LENGTH`
-   * characters, shown in the prompt under the question. A choice question with a long list of options keeps to
-   * `MAX_CHOICE_HELP_LINES`, and its prompt drops the help lines that would push the options off a terminal of 24 rows.
+   * characters, shown in the prompt under the question. The dialog drops the lines a short terminal has no room for.
    */
   readonly help: readonly string[];
+  /** What to watch out for when answering, shown in the warning color right under the question. */
+  readonly warning?: string;
   readonly kind: AnswerKind;
   /** Shown for an unset optional field. */
   readonly unsetLabel?: string;
@@ -84,36 +86,13 @@ export interface QuestionnaireState {
   readonly error?: string;
 }
 
-/** What the extension shows for the current question, with `ctx.ui.input` or `ctx.ui.select`. */
+/** What the extension shows for the current question: a text input or a list of choices. */
 export type SetupPrompt =
-  | { readonly kind: "input"; readonly title: string }
-  | { readonly kind: "select"; readonly title: string; readonly options: readonly string[] };
+  | { readonly kind: "input"; readonly title: DialogText }
+  | { readonly kind: "select"; readonly title: DialogText; readonly options: readonly DialogChoice[] };
 
 /** Longest line of a question's help, so a prompt fits a terminal of 80 columns without wrapping. */
 export const MAX_HELP_LINE_LENGTH = 78;
-
-/** Longest help of a choice question with a long list of options (`review.model`), for a terminal of 24 rows. */
-export const MAX_CHOICE_HELP_LINES = 2;
-
-/**
- * Lines of a `select` dialog that fit a terminal of 24 rows next to Pi's own frame (borders, spacing, key hints and a
- * three-line footer): the lines of the title plus the lines of the visible options. Pi's selector shows ten options
- * and adds a line with the position when there are more.
- */
-export const SELECT_ROWS_BUDGET = 13;
-const SELECT_VISIBLE_OPTIONS = 10;
-
-/**
- * The title of a choice question, cut to fit `SELECT_ROWS_BUDGET` next to its options: the heading and the question
- * always stay, then the instruction, then the help from its first line. A long list of options (many models) leaves
- * no room for the help.
- */
-function selectTitle(head: readonly string[], help: readonly string[], instruction: string, error: readonly string[], optionCount: number) {
-  const optionRows = Math.min(optionCount, SELECT_VISIBLE_OPTIONS) + (optionCount > SELECT_VISIBLE_OPTIONS ? 1 : 0);
-  const room = SELECT_ROWS_BUDGET - optionRows - head.length - error.length;
-  if (room <= 0) return [...head, ...error];
-  return [...head, ...help.slice(0, room - 1), instruction, ...error];
-}
 
 const getAt = (draft: Draft, key: string): unknown =>
   key.split(".").reduce<unknown>((value, part) => (isRecord(value) ? value[part] : undefined), draft);
@@ -384,7 +363,8 @@ export const CONFIG_QUESTIONS: readonly Question[] = [
   {
     key: "analysisExtraTools",
     topic: ANALYSIS,
-    text: "Extra tools: one turned on can do whatever it does, also change files",
+    text: "Extra tools for the analysis sessions",
+    warning: "A tool turned on can do whatever it does, also change files.",
     help: [
       "Analysis sessions read code and write specs only. [x] is on, [ ] is off.",
       "Pick a tool to switch it. Shells and agent tools are never offered.",
@@ -501,26 +481,31 @@ export function formatValue(question: Question, value: unknown, context: Questio
 /** The first option of a `tool_list` question: keeps the tools as they are shown and goes on. */
 export const TOOLS_DONE = "Done";
 
-/** Longest option of the tool list, so it fits a terminal of 80 columns inside Pi's selector. */
+/** Longest option of the tool list, so it fits a terminal of 80 columns inside the dialog. */
 const TOOL_OPTION_WIDTH = 70;
 
 const cut = (text: string, width: number): string => (text.length <= width ? text : `${text.slice(0, Math.max(0, width - 1))}…`);
 
+const MARK_WIDTH = "[x]".length;
+
 /** An option of the tool list: the on/off mark, the name and, when it fits, where the tool comes from. */
-function toolOptionLabel(tool: OfferedTool, on: boolean): string {
+function toolChoice(tool: OfferedTool, on: boolean): DialogChoice {
   const base = cut(`${on ? "[x]" : "[ ]"} ${tool.name}`, TOOL_OPTION_WIDTH);
   const room = TOOL_OPTION_WIDTH - base.length - "  ()".length;
-  return tool.origin === "" || room < 4 ? base : `${base}  (${cut(tool.origin, room)})`;
+  const origin = tool.origin === "" || room < 4 ? "" : `  (${cut(tool.origin, room)})`;
+  const segments: TextPart[] = [part(on ? "success" : "dim", base.slice(0, MARK_WIDTH)), part("text", base.slice(MARK_WIDTH))];
+  if (origin !== "") segments.push(part("muted", origin));
+  return { label: `${base}${origin}`, segments };
 }
 
 const toolNames = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
 
 /** The options of a `tool_list` question: `Done` first, so Enter keeps the choice, then every offered tool with its mark. */
-function toolListOptions(current: unknown, context: QuestionContext): { label: string; name?: string }[] {
+function toolListOptions(current: unknown, context: QuestionContext): (DialogChoice & { name?: string })[] {
   const on = new Set(toolNames(current));
   return [
     { label: TOOLS_DONE },
-    ...offerableTools(context.tools ?? []).map((tool) => ({ label: toolOptionLabel(tool, on.has(tool.name)), name: tool.name })),
+    ...offerableTools(context.tools ?? []).map((tool) => ({ ...toolChoice(tool, on.has(tool.name)), name: tool.name })),
   ];
 }
 
@@ -540,25 +525,24 @@ export function promptFor(
   const question = questionnaire.questions[state.position];
   if (!question) return undefined;
   const current = getAt(state.draft, question.key);
-  const error = state.error ? [`Invalid answer: ${state.error}`] : [];
-  const heading = [`${question.topic} · ${question.key}`, question.text];
+  const error = state.error ? [part("error", `Invalid answer: ${state.error}`)] : [];
+  const heading = [part("heading", `${question.topic} · ${question.key}`), part("heading", question.text)];
+  const warning = question.warning === undefined ? [] : [part("warning", question.warning)];
+  const help = question.help.map((line) => part("text", line));
   if (question.kind === "choice") {
-    const instruction = `Pick one. The first option is the ${context.valueLabel} value.`;
-    const options = selectOptions(question, current, context);
-    return { kind: "select", title: selectTitle(heading, question.help, instruction, error, options.length).join("\n"), options };
+    const instruction = part("text", `Pick one. The first option is the ${context.valueLabel} value.`);
+    const options = labelChoices(selectOptions(question, current, context));
+    return { kind: "select", title: [...heading, ...warning, ...help, instruction, ...error], options };
   }
   if (question.kind === "tool_list") {
-    const instruction = `Pick a tool to turn it on or off. ${TOOLS_DONE} keeps the choice.`;
-    const options = toolListOptions(current, context).map((option) => option.label);
-    return { kind: "select", title: selectTitle(heading, question.help, instruction, error, options.length).join("\n"), options };
+    const instruction = part("text", `Pick a tool to turn it on or off. ${TOOLS_DONE} keeps the choice.`);
+    return { kind: "select", title: [...heading, ...warning, ...help, instruction, ...error], options: toolListOptions(current, context) };
   }
   const suggestions = question.suggestions?.(context) ?? [];
-  const offered = suggestions.length > 0 ? [`Available: ${suggestions.join(", ")}; or type another name`] : [];
-  const shown = `${capitalize(context.valueLabel)}: ${formatValue(question, current, context)}`;
-  return {
-    kind: "input",
-    title: [...heading, ...question.help, ...offered, shown, "Type a new value, or press Enter to keep it.", ...error].join("\n"),
-  };
+  const offered = suggestions.length > 0 ? [part("muted", `Available: ${suggestions.join(", ")}; or type another name`)] : [];
+  const shown = part("muted", `${capitalize(context.valueLabel)}: ${formatValue(question, current, context)}`);
+  const instruction = part("muted", "Type a new value, or press Enter to keep it.");
+  return { kind: "input", title: [...heading, ...warning, ...help, ...offered, shown, instruction, ...error] };
 }
 
 const capitalize = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
@@ -710,9 +694,9 @@ export type ConfirmationChoice = "confirm" | "show_full" | "cancel";
  * it goes back to the confirmation.
  */
 export interface Confirmation {
-  readonly title: string;
+  readonly title: DialogText;
   readonly choices: readonly { readonly choice: ConfirmationChoice; readonly label: string }[];
-  readonly full: { readonly title: string; readonly options: readonly string[] };
+  readonly full: { readonly title: DialogText; readonly options: readonly string[] };
 }
 
 export const SHOW_FULL_SETTINGS = "Show the full settings";
@@ -727,14 +711,14 @@ function confirmation(
   fullLines: readonly string[],
 ): Confirmation {
   return {
-    title: [question, whatItDoes, ...compact].join("\n"),
+    title: [part("heading", question), part("text", whatItDoes), ...compact.map((line) => part("text", line))],
     choices: [
       { choice: "confirm", label: confirmLabel },
       { choice: "show_full", label: SHOW_FULL_SETTINGS },
       { choice: "cancel", label: CANCEL_LABEL },
     ],
     full: {
-      title: `${question}\nFull settings (nothing is written yet). Pick any line to go back.`,
+      title: [part("heading", question), part("text", "Full settings (nothing is written yet). Pick any line to go back.")],
       options: [BACK_TO_CONFIRMATION, ...fullLines],
     },
   };
@@ -804,22 +788,24 @@ export const SPECS_FOLDER_CHOICES: readonly { readonly choice: SpecsFolderChoice
 ];
 
 /** The title of the existing specs folder choice: what the folder holds. */
-export function specsFolderTitle(specsDir: string, summary: SpecsFolderSummary): string {
+export function specsFolderTitle(specsDir: string, summary: SpecsFolderSummary): DialogText {
   return [
-    `${specsDir} already contains ${specCount(summary)} spec file(s):`,
-    `- ${summary.withMetadata.length} with backlog-chain metadata;`,
-    `- ${summary.withoutMetadata.length} without metadata: they would all be treated as ready work items, including work already done;`,
-    `- ${summary.invalid.length} invalid.`,
-    "Every .md file in this folder would be read as a work item. What should the setup do?",
-  ].join("\n");
+    part("heading", `${specsDir} already contains ${specCount(summary)} spec file(s):`),
+    part("text", `- ${summary.withMetadata.length} with backlog-chain metadata;`),
+    part(
+      "warning",
+      `- ${summary.withoutMetadata.length} without metadata: they would all be treated as ready work items, including work already done;`,
+    ),
+    part("text", `- ${summary.invalid.length} invalid.`),
+    part("text", "Every .md file in this folder would be read as a work item. What should the setup do?"),
+  ];
 }
 
 /** The warning about specs outside `specsDir`. */
-export const specsElsewhereNotice = (specsDir: string): string =>
-  [
-    `Only the files in ${specsDir} are read as work items. Existing specs elsewhere in the project are neither used nor converted.`,
-    "Continue goes on with the setup (nothing is written yet); Cancel stops it.",
-  ].join("\n");
+export const specsElsewhereNotice = (specsDir: string): DialogText => [
+  part("heading", `Only the files in ${specsDir} are read as work items. Existing specs elsewhere in the project are neither used nor converted.`),
+  part("text", "Continue goes on with the setup (nothing is written yet); Cancel stops it."),
+];
 
 /**
  * The ids recorded as done by "mark the existing files as done": the valid specs whose name is a valid id. Invalid
@@ -857,11 +843,10 @@ export const BACKLOG_FILE_CHOICES: readonly { readonly choice: BacklogFileChoice
 
 /** Why a backlog path cannot be used: the file there was not generated by the chain. */
 /** The foreign backlog dialog: the problem, and what each choice does. */
-export const foreignBacklogTitle = (backlog: string): string =>
-  [
-    `${foreignBacklogMessage(backlog)}.`,
-    "Choose another path (the setup asks for it) or cancel; the existing file is never touched.",
-  ].join("\n");
+export const foreignBacklogTitle = (backlog: string): DialogText => [
+  part("heading", `${foreignBacklogMessage(backlog)}.`),
+  part("text", "Choose another path (the setup asks for it) or cancel; the existing file is never touched."),
+];
 
 export const foreignBacklogMessage = (backlog: string): string =>
   `${backlog} already exists and was not generated by backlog-chain: the setup does not overwrite it`;
@@ -887,21 +872,22 @@ export type GitignoreChoice = "leave" | "add" | "add_and_commit";
 export function gitignoreQuestion(
   configDir: string,
   git: GitignoreGitState,
-): { readonly title: string; readonly choices: readonly { readonly choice: GitignoreChoice; readonly label: string }[] } {
+): { readonly title: DialogText; readonly choices: readonly { readonly choice: GitignoreChoice; readonly label: string }[] } {
   const entry = gitignoreEntry(configDir);
   const notOffered: Record<GitignoreGitState, string | undefined> = {
     clean: undefined,
     dirty: "Committing it from here is not offered: .gitignore already has uncommitted changes.",
     no_git: "Committing it from here is not offered: the project is not in a git repository.",
   };
-  const title = [
-    `${entry} holds local files (state, logs, drafts and lock). Add it to .gitignore?`,
-    "These files belong to this machine and change all the time, so they should",
-    "stay out of git: a line in .gitignore makes git skip them.",
-    "A changed .gitignore must be committed before the chain starts: the chain",
-    "does not start while a file you changed is uncommitted.",
-    ...(notOffered[git] ? [notOffered[git]] : []),
-  ].join("\n");
+  const offeredNot = notOffered[git];
+  const title: DialogText = [
+    part("heading", `${entry} holds local files (state, logs, drafts and lock). Add it to .gitignore?`),
+    part("text", "These files belong to this machine and change all the time, so they should"),
+    part("text", "stay out of git: a line in .gitignore makes git skip them."),
+    part("text", "A changed .gitignore must be committed before the chain starts: the chain"),
+    part("text", "does not start while a file you changed is uncommitted."),
+    ...(offeredNot === undefined ? [] : [part("warning", offeredNot)]),
+  ];
   const choices: { choice: GitignoreChoice; label: string }[] = [
     { choice: "leave", label: "Leave .gitignore as it is (you can add the line later by hand)" },
     { choice: "add", label: "Add the line (you commit .gitignore yourself)" },
@@ -1184,25 +1170,23 @@ export const NO_LONGER_INITIALIZED_MESSAGE =
  * One typed by hand offers the setup, or only reports it without a UI.
  */
 /** The first dialog of the setup: what it creates and what each choice means. */
-export const setupIntroTitle = (configDir: string): string =>
-  [
-    "Set up backlog-chain in this project",
-    `The setup creates ${posix.join(configDir, "chain.json")} (the settings), a specs folder with a`,
-    "guide and a template, and backlog.md (the list of items). Nothing is written",
-    "before the final confirmation.",
-    "- Use defaults: nothing more is asked (change it later: /backlog-chain-config)",
-    `- Configure step by step: up to ${CONFIG_QUESTIONS.length} questions, each one explained`,
-    "- Cancel: nothing is written",
-  ].join("\n");
+export const setupIntroTitle = (configDir: string): DialogText => [
+  part("heading", "Set up backlog-chain in this project"),
+  part("text", `The setup creates ${posix.join(configDir, "chain.json")} (the settings), a specs folder with a`),
+  part("text", "guide and a template, and backlog.md (the list of items). Nothing is written"),
+  part("text", "before the final confirmation."),
+  part("text", "- Use defaults: nothing more is asked (change it later: /backlog-chain-config)"),
+  part("text", `- Configure step by step: up to ${CONFIG_QUESTIONS.length} questions, each one explained`),
+  part("text", "- Cancel: nothing is written"),
+];
 
 /** The dialog that offers the setup when a command needs an initialized project. */
-export const notInitializedTitle = (configDir: string): string =>
-  [
-    "This project is not initialized for backlog-chain.",
-    `It has no ${posix.join(configDir, "chain.json")} yet, so the command you typed cannot run.`,
-    "Run setup now: asks a few questions, then your command goes on.",
-    "Cancel: nothing is written and the command does not run.",
-  ].join("\n");
+export const notInitializedTitle = (configDir: string): DialogText => [
+  part("heading", "This project is not initialized for backlog-chain."),
+  part("text", `It has no ${posix.join(configDir, "chain.json")} yet, so the command you typed cannot run.`),
+  part("text", "Run setup now: asks a few questions, then your command goes on."),
+  part("text", "Cancel: nothing is written and the command does not run."),
+];
 
 export type NotInitializedAction = "stop_chain" | "offer_setup" | "report";
 
