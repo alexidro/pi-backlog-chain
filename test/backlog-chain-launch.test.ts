@@ -98,6 +98,22 @@ function isRunning(pid: number) {
   }
 }
 
+/** The pids of the direct children of a process. */
+function childrenOf(parent: number) {
+  const children: number[] = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      // The fields after the command name, which is in parentheses and may hold spaces: state, then the parent pid.
+      const [, parentPid] = readFileSync(`/proc/${name}/stat`, "utf8").replace(/^.*\) /, "").split(" ");
+      if (Number(parentPid) === parent) children.push(Number(name));
+    } catch {
+      // Gone while scanning.
+    }
+  }
+  return children;
+}
+
 /** The pid a command wrote into `file` (see `LEAVE_COMMAND`). */
 const pidOf = (file: string) => Number(readFileSync(file, "utf8").trim());
 
@@ -346,6 +362,27 @@ exit 0`);
       expect(launcher.output()).toContain("backlog-chain-launch: stopped");
       expect(log()).toHaveLength(1);
       expect(existsSync(join(project, ".pi", "chain", "launcher.pid"))).toBe(false);
+    });
+  }
+
+  for (const signal of ["TERM", "HUP", "INT"] as const) {
+    // Run in a session of its own: with the terminal of `script` as its controlling one, the hangup that follows the
+    // launcher's exit would kill the watcher too and hide the bug.
+    it.skipIf(!HAS_SETSID)(`leaves no heartbeat watcher behind when the launcher is stopped with ${signal} while Pi runs`, async () => {
+      const { project, env, state } = sandbox(`touch "\${CHAIN_STATE:?}/ready"
+sleep 2
+exit 0`);
+      const launcher = inTerminalAsync(`--no-tmux ${project}`, env, "setsid -w sh");
+      expect(await until(() => existsSync(join(state, "ready")))).toBe(true);
+      const loop = Number(readFileSync(join(project, ".pi", "chain", "launcher.pid"), "utf8"));
+      // The watcher is the only child of the loop that is another copy of the launcher script (Pi is `sh .../pi`).
+      const watchers = childrenOf(loop).filter((pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(LAUNCHER));
+      expect(watchers).toHaveLength(1);
+
+      process.kill(loop, `SIG${signal}`);
+      await launcher.ended;
+
+      expect(await until(() => !isRunning(watchers[0] as number), 5_000), "the heartbeat watcher is still running").toBe(true);
     });
   }
 

@@ -240,11 +240,24 @@ stop_run() {
 # The launch value of the run Pi is in, or was last in; what the traps clean up after.
 run_token=
 
+# The pid of the heartbeat watcher of the current run; empty when none is running, so nothing stale is ever signalled.
+watcher_pid=
+
+# Stops the heartbeat watcher, if one runs. Safe to call again: the pid is forgotten before it is signalled.
+stop_watcher() {
+  [ -n "$watcher_pid" ] || return 0
+  watcher_stopping=$watcher_pid
+  watcher_pid=
+  kill "$watcher_stopping" 2>/dev/null
+  wait "$watcher_stopping" 2>/dev/null
+}
+
 # The launcher is asked to stop (`$1` is its exit status): the remaining signals are ignored, so a second Ctrl+C
 # cannot cut the cleanup short.
 stop_launcher() {
   trap '' INT TERM HUP
   restore_terminal
+  stop_watcher
   stop_run "$run_token"
   run_token=
   say "stopped"
@@ -295,7 +308,7 @@ run_loop() {
   fi
   printf '%s\n' "$$" >"$pid_file"
   saved_terminal=$(stty -g 2>/dev/null)
-  trap 'stop_run "$run_token"; restore_terminal; rm -f "$pid_file"' EXIT
+  trap 'stop_watcher; stop_run "$run_token"; restore_terminal; rm -f "$pid_file"' EXIT
   trap 'printf "\n"; stop_launcher 130' INT
   trap 'stop_launcher 143' TERM
   trap 'stop_launcher 129' HUP
@@ -309,14 +322,13 @@ run_loop() {
     run_token=$token
     started=$(date +%s)
     watch_heartbeat "$token" &
-    watcher=$!
+    watcher_pid=$!
     PI_BACKLOG_CHAIN_LAUNCH=$token pi "$message"
     code=$?
     # Measured before the cleanup, whose grace period must not make a quick exit look slow.
     elapsed=$(($(date +%s) - started))
     restore_terminal
-    kill "$watcher" 2>/dev/null
-    wait "$watcher" 2>/dev/null
+    stop_watcher
     stop_run "$token"
     if [ "$elapsed" -lt "$FAST_EXIT_SECONDS" ]; then
       quick_exits=$((quick_exits + 1))
