@@ -17,9 +17,19 @@
 # by the Pi it started, says the run has made no progress for longer than watchdogMinutes plus a grace period. Idle,
 # listening, paused or frozen chains write no heartbeat and are never killed.
 #
+# Every Pi the launcher starts carries PI_BACKLOG_CHAIN_LAUNCH=<loop pid>-<run number>, and so does everything that Pi
+# starts. A Pi that is killed or crashes cannot stop the commands it was running, so after every Pi exit (and when the
+# launcher itself stops) the launcher looks for the processes that still carry that exact value and stops them:
+# SIGTERM, then SIGKILL after a grace period. That includes a command started on purpose to keep running (a dev
+# server); it never includes the launcher, its heartbeat watcher, a tmux server, or anything of another launcher. It
+# reads /proc/<pid>/environ (Linux, WSL); where that is not readable (macOS) it does nothing and says nothing. It says
+# how many processes it stopped and their names, never their environment or arguments. A launcher started by a command
+# of another launcher's Pi drops the outer value and starts again, so it never carries it.
+#
 # Tuning, mostly for tests: BACKLOG_CHAIN_RELAUNCH_DELAYS (seconds, default "5 30 60 120 300"),
 # BACKLOG_CHAIN_FAST_EXIT_SECONDS (default 60), BACKLOG_CHAIN_MAX_FAST_EXITS (default 5),
-# BACKLOG_CHAIN_HEARTBEAT_CHECK_SECONDS (default 30).
+# BACKLOG_CHAIN_HEARTBEAT_CHECK_SECONDS (default 30), BACKLOG_CHAIN_KILL_GRACE_SECONDS (default 10: the wait between
+# SIGTERM and SIGKILL, for a hung Pi and for the commands a dead Pi left).
 
 set -u
 
@@ -30,8 +40,9 @@ DELAYS=${BACKLOG_CHAIN_RELAUNCH_DELAYS:-5 30 60 120 300}
 FAST_EXIT_SECONDS=${BACKLOG_CHAIN_FAST_EXIT_SECONDS:-60}
 MAX_FAST_EXITS=${BACKLOG_CHAIN_MAX_FAST_EXITS:-5}
 HEARTBEAT_CHECK_SECONDS=${BACKLOG_CHAIN_HEARTBEAT_CHECK_SECONDS:-30}
-# Seconds between the polite stop of a hung Pi and the forced one.
-KILL_GRACE_SECONDS=10
+# Seconds between the polite stop (of a hung Pi, or of the commands a dead Pi left) and the forced one.
+KILL_GRACE_SECONDS=${BACKLOG_CHAIN_KILL_GRACE_SECONDS:-10}
+LAUNCH_VARIABLE=PI_BACKLOG_CHAIN_LAUNCH
 
 say() {
   printf '%s: %s\n' "$PROGRAM" "$*" >&2
@@ -44,6 +55,14 @@ usage() {
 # The launcher itself as an absolute path, so the tmux session can run it from anywhere.
 self_dir=$(cd "$(dirname "$0")" && pwd -P) || exit 2
 self="$self_dir/$(basename "$0")"
+
+# A launcher started by a command of another launcher's Pi inherited that run's value. The environment of a process is
+# fixed when it starts, so `unset` is not enough: start again without it, so that this loop, its watcher and its tmux
+# server never carry a value the outer launcher cleans up by.
+if [ -n "${PI_BACKLOG_CHAIN_LAUNCH:-}" ]; then
+  unset PI_BACKLOG_CHAIN_LAUNCH
+  exec sh "$self" "$@"
+fi
 
 use_tmux=1
 project=
@@ -146,6 +165,92 @@ watch_heartbeat() {
   done
 }
 
+# Pids of the processes whose environment holds exactly `PI_BACKLOG_CHAIN_LAUNCH=<token>` (one per line). The
+# environment is a list of NUL-separated entries: each becomes a line, and the whole line must match, so run 1 never
+# matches run 10. A process that cannot be read (gone, or not ours) does not match. The loop itself and tmux servers
+# are never listed; a heartbeat watcher and the scanner's own processes carry no value.
+run_processes() {
+  for scan_dir in /proc/[0-9]*; do
+    scan_pid=${scan_dir#/proc/}
+    [ "$scan_pid" != "$$" ] || continue
+    tr '\0' '\n' 2>/dev/null <"$scan_dir/environ" | grep -qxF "$LAUNCH_VARIABLE=$1" || continue
+    case $(cat "$scan_dir/comm" 2>/dev/null) in tmux*) continue ;; esac
+    printf '%s\n' "$scan_pid"
+  done
+}
+
+# The command names of the given pids, each once, for a message: anything that is not a plain character becomes `?`.
+command_names() {
+  names=
+  while IFS= read -r name; do
+    [ -n "$name" ] && names="${names:+$names, }$name"
+  done <<EOF
+$(for name_pid in "$@"; do tr -c 'A-Za-z0-9._+:@ ()\n-' '?' 2>/dev/null <"/proc/$name_pid/comm"; done | sort -u)
+EOF
+  printf '%s' "$names"
+}
+
+# A short pause, a fraction of a second where `sleep` allows it.
+nap() {
+  sleep 0.2 2>/dev/null || sleep 1
+}
+
+# Stops what is left of the run `token` (see the header): SIGTERM to each process found, a wait of at most
+# KILL_GRACE_SECONDS that ends as soon as none is left, then SIGKILL. It finds them again by their environment instead
+# of asking whether a pid is alive (a process that is dead but not yet reaped still answers), finds the ones forked
+# meanwhile, and looks again right before SIGKILL so a pid reused in the meantime is never hit. Safe to call again.
+stop_run() {
+  [ -n "${1:-}" ] || return 0
+  [ -r "/proc/$$/environ" ] || return 0
+  stop_token=$1
+  stop_pids=$(run_processes "$stop_token")
+  [ -n "$stop_pids" ] || return 0
+  # shellcheck disable=SC2086
+  set -- $stop_pids
+  if [ "$#" -eq 1 ]; then noun=process; else noun=processes; fi
+  say "stopping $# $noun left running by the Pi that exited: $(command_names "$@")"
+  stop_termed=
+  stop_deadline=$(($(date +%s) + KILL_GRACE_SECONDS))
+  while :; do
+    for stop_pid in $stop_pids; do
+      case " $stop_termed " in
+        *" $stop_pid "*) ;;
+        *)
+          kill -TERM "$stop_pid" 2>/dev/null
+          stop_termed="$stop_termed $stop_pid"
+          ;;
+      esac
+    done
+    [ "$(date +%s)" -lt "$stop_deadline" ] || break
+    nap
+    stop_pids=$(run_processes "$stop_token")
+    [ -n "$stop_pids" ] || return 0
+  done
+  stop_rounds=0
+  while [ "$stop_rounds" -lt 5 ]; do
+    stop_pids=$(run_processes "$stop_token")
+    [ -n "$stop_pids" ] || return 0
+    # shellcheck disable=SC2086
+    kill -KILL $stop_pids 2>/dev/null
+    stop_rounds=$((stop_rounds + 1))
+    nap
+  done
+}
+
+# The launch value of the run Pi is in, or was last in; what the traps clean up after.
+run_token=
+
+# The launcher is asked to stop (`$1` is its exit status): the remaining signals are ignored, so a second Ctrl+C
+# cannot cut the cleanup short.
+stop_launcher() {
+  trap '' INT TERM HUP
+  restore_terminal
+  stop_run "$run_token"
+  run_token=
+  say "stopped"
+  exit "$1"
+}
+
 # The terminal settings from before the first Pi (`stty -g`); empty when stdin is not a terminal.
 saved_terminal=
 
@@ -190,9 +295,10 @@ run_loop() {
   fi
   printf '%s\n' "$$" >"$pid_file"
   saved_terminal=$(stty -g 2>/dev/null)
-  trap 'restore_terminal; rm -f "$pid_file"' EXIT
-  trap 'printf "\n"; say "stopped"; exit 130' INT
-  trap 'say "stopped"; exit 143' TERM
+  trap 'stop_run "$run_token"; restore_terminal; rm -f "$pid_file"' EXIT
+  trap 'printf "\n"; stop_launcher 130' INT
+  trap 'stop_launcher 143' TERM
+  trap 'stop_launcher 129' HUP
 
   run=0
   quick_exits=0
@@ -200,15 +306,19 @@ run_loop() {
     run=$((run + 1))
     token="$$-$run"
     if [ "$run" -eq 1 ]; then message=$START_MESSAGE; else message=$RELAUNCH_MESSAGE; fi
+    run_token=$token
     started=$(date +%s)
     watch_heartbeat "$token" &
     watcher=$!
     PI_BACKLOG_CHAIN_LAUNCH=$token pi "$message"
     code=$?
+    # Measured before the cleanup, whose grace period must not make a quick exit look slow.
+    elapsed=$(($(date +%s) - started))
     restore_terminal
     kill "$watcher" 2>/dev/null
     wait "$watcher" 2>/dev/null
-    if [ $(($(date +%s) - started)) -lt "$FAST_EXIT_SECONDS" ]; then
+    stop_run "$token"
+    if [ "$elapsed" -lt "$FAST_EXIT_SECONDS" ]; then
       quick_exits=$((quick_exits + 1))
     else
       quick_exits=0
